@@ -1,0 +1,17 @@
+# Credentials — ne jamais committer
+.env
+
+# Données clients et collections API
+*.xlsx
+*.csv
+*.postman_collection.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Streamlit cache
+.streamlit/secrets.toml
