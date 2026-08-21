@@ -1053,8 +1053,16 @@ with tab3:
                     "SIM ID":   detail.get("sim_id",  "—"),
                     "Supplier": detail.get("sim_name", "—"),
                     "Status":   "OK" if ok else "Error",
+                    # process_supplier renvoie DEUX formes d'echec : une cle
+                    # "error" (chaine) sur les sorties precoces, et une cle
+                    # "errors" (liste) sur le chemin normal. Ne lire que
+                    # "error" affichait "—" sur toute une famille d'echecs,
+                    # alors que le message existait.
                     "Detail":   (" / ".join(detail.get("log", [])) if ok
-                                 else detail.get("error", "—")),
+                                 else (detail.get("error")
+                                       or "; ".join(detail.get("errors", []))
+                                       or " / ".join(detail.get("log", []))
+                                       or "—")),
                 }
                 fait += 1
                 status_ph.caption(f"{fait} / {n_total} processed")

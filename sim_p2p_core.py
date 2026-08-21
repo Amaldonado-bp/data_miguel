@@ -273,6 +273,25 @@ def _texte_erreur(r):
         return r.text
 
 
+def _norm(v):
+    """Texte comparable : minuscules, sans caractere non alphanumerique."""
+    texte = _texte_erreur(v) if hasattr(v, "text") else str(v)
+    return _RE_NON_ALNUM.sub("", texte.lower())
+
+
+def erreur_tva_invalide(v):
+    """La reponse denonce-t-elle une TVA invalide sur le fournisseur P2P ?
+
+        "Supplier record associated with this record contains an invalid VAT
+         ID. Please correct the VAT ID format for  on the supplier record..."
+
+    Le blanc avant "on the supplier record" est le nom de pays manquant : la
+    cause la plus frequente est une tax registration P2P SANS PAYS, que Coupa
+    ne sait donc pas valider. Accepte une reponse ou un texte deja extrait.
+    """
+    return "invalidvatid" in _norm(v)
+
+
 def erreur_contact_interne(r):
     """La reponse denonce-t-elle un L&S Internal Contact inactif ?
 
@@ -287,8 +306,54 @@ def erreur_contact_interne(r):
     "L&S Internal Contact" ne correspondaient a aucun motif : le rattrapage
     existait mais ne se declenchait jamais sur le message reellement renvoye.
     """
-    t = _RE_NON_ALNUM.sub("", _texte_erreur(r).lower())
+    t = _norm(r)
     return "lsinternalcontact" in t or "supplierowner" in t
+
+
+# Pays applique aux tax registrations P2P qui n'en ont aucune. Coupa bloque
+# toute ecriture sur la fiche SIM tant qu'une tax reg P2P reste sans pays.
+PAYS_FORCE_P2P = "FR"
+
+
+def forcer_pays_p2p(session, base_url, token, p2p_id, code=PAYS_FORCE_P2P,
+                    dry_run=False):
+    """Pose un pays sur les tax regs P2P ACTIVES qui n'en ont pas.
+
+    Retourne (lignes de log, quelque_chose_a_change).
+
+    On ne touche jamais a une tax reg qui a deja un pays : seules celles sans
+    pays bloquent la validation. Le code applique est force (FR par defaut) et
+    chaque numero concerne est journalise -- sur une TVA etrangere, par exemple
+    suisse, FR serait faux et doit rester visible dans le rapport.
+    """
+    r = request(session, "GET", f"{base_url}/api/suppliers/{p2p_id}", token)
+    if r.status_code != 200:
+        return [f"P2P {p2p_id} illisible : HTTP {r.status_code}"], False
+
+    lignes, par_adresse = [], {}
+    for a in r.json().get("supplier-addresses", []):
+        for t in a.get("tax-registrations", []):
+            if not is_active(t) or (t.get("country") or {}).get("code"):
+                continue
+            par_adresse.setdefault(a["id"], []).append(
+                {"id": t["id"], "country": {"code": code}})
+            lignes.append(f"P2P tax reg {t['id']} ({t.get('number')}) : "
+                          f"pays absent -> {code} force")
+
+    if not par_adresse:
+        return [], False
+    if dry_run:
+        return lignes, True
+
+    for addr_id, trs in par_adresse.items():
+        rr = request(session, "PUT", f"{base_url}/api/suppliers/{p2p_id}", token,
+                     data=json.dumps({"supplier-addresses": [
+                         {"id": addr_id, "tax-registrations": trs}]}))
+        if rr.status_code not in (200, 201):
+            lignes.append(f"[ECHEC] pays force sur P2P adresse {addr_id} : "
+                          f"HTTP {rr.status_code} {rr.text[:120]}")
+            return lignes, False
+    return lignes, True
 
 
 def vider_contact_interne(session, base_url, token, sim_id):
@@ -748,6 +813,20 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
     # asynchrone apres nos ecritures et ressusciterait l'ancien etat. Le menage
     # se fait en fin de traitement, via reconcile_p2p_tax_regs().
 
+    # Coupa refuse toute ecriture sur la fiche SIM tant que le fournisseur P2P
+    # associe porte une tax reg sans pays. On force le pays UNE SEULE FOIS par
+    # fournisseur, puis on rejoue l'ecriture qui avait echoue.
+    etat_deblocage = {"tente": False}
+
+    def debloquer_tva():
+        if etat_deblocage["tente"]:
+            return False
+        etat_deblocage["tente"] = True
+        lignes, change = forcer_pays_p2p(session, base_url, token, p2p_id,
+                                         dry_run=dry_run)
+        log_.extend(lignes)
+        return change
+
     # --- Maj adresse / nom ---
     do_addr = flags.get("address") and (
         any([data.get("street"), data.get("city"), data.get("postal"), addr_cc])
@@ -755,13 +834,18 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
     name  = data.get("name")         if flags.get("name")         else None
     dname = data.get("display_name") if flags.get("display_name") else None
     if do_addr or name or dname:
-        ok, detail = update_sim(
-            session, base_url, token, sim_id, sim_addr_id, name, dname,
-            data.get("street")  if do_addr else None,
-            data.get("street2") if do_addr else None,
-            data.get("city")    if do_addr else None,
-            data.get("postal")  if do_addr else None,
-            addr_cc             if do_addr else None, dry_run)
+        def _maj():
+            return update_sim(
+                session, base_url, token, sim_id, sim_addr_id, name, dname,
+                data.get("street")  if do_addr else None,
+                data.get("street2") if do_addr else None,
+                data.get("city")    if do_addr else None,
+                data.get("postal")  if do_addr else None,
+                addr_cc             if do_addr else None, dry_run)
+
+        ok, detail = _maj()
+        if not ok and erreur_tva_invalide(detail) and debloquer_tva():
+            ok, detail = _maj()
         if not ok:
             return False, {"sim_id": sim_id, "sim_name": sim_name,
                            "error": f"SIM update: {detail}"}
@@ -787,10 +871,24 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
                 (data.get("siret"), True,  "SIRET")]
     if flags.get("tax_reg"):
         a_creer = [(n, l, lib) for n, l, lib in tax_regs if n]
-        res = en_parallele([
-            (lambda n=n, l=l: create_sim_tax_reg(session, base_url, token, sim_id,
-                                                 sim_addr_id, n, l, tax_cc, dry_run))
-            for n, l, _ in a_creer])
+
+        def _creer(lot):
+            return en_parallele([
+                (lambda n=n, l=l: create_sim_tax_reg(session, base_url, token,
+                                                     sim_id, sim_addr_id, n, l,
+                                                     tax_cc, dry_run))
+                for n, l, _ in lot])
+
+        res = _creer(a_creer)
+        # Meme blocage possible ici : on force le pays puis on rejoue les
+        # seules creations qui ont echoue pour cette raison.
+        bloques = [i for i, (ok, info) in enumerate(res)
+                   if not ok and erreur_tva_invalide(info)]
+        if bloques and debloquer_tva():
+            rejoue = _creer([a_creer[i] for i in bloques])
+            for i, r2 in zip(bloques, rejoue):
+                res[i] = r2
+
         for (n, l, lib), (ok, info) in zip(a_creer, res):
             log_.append(f"SIM {lib}: {'cree' if ok else 'ECHEC'} ({n}, pays {tax_cc})")
             if not ok:
