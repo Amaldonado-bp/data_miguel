@@ -10,9 +10,11 @@ desactive celui au plus grand id — le cree manuellement, donc le plus recent.
 La tax reg conservee est celle au plus petit id : celle de la sync automatique.
 
 QUAND L'UTILISER
-  bulk_update_sim.py relit desormais le P2P avant d'y creer quoi que ce soit
-  (create_missing_p2p_tax_regs dans sim_p2p_core.py) : il ne produit plus de
-  doublons. Ce script reste utile pour :
+  bulk_update_sim.py reconcilie desormais le P2P APRES ses ecritures SIM
+  (reconcile_p2p_tax_regs dans sim_p2p_core.py) : il desactive lui-meme tout
+  ce qui est actif et hors perimetre, y compris ce que la synchronisation
+  Coupa a pu recreer. Il ne produit donc plus de doublons. Ce script reste
+  utile pour :
     - remettre a plat les fournisseurs traites par l'ancienne version
     - controler ponctuellement qu'aucun doublon n'est reapparu
 

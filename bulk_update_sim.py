@@ -20,16 +20,19 @@ exception : mappée avec une cellule vide, elle efface la ligne 2 de l'adresse.
 Pour chaque fournisseur :
     0. Si la colonne Active vaut Non/No/False : passage du P2P en inactive
        et ON PASSE AU SUIVANT — aucune autre mise à jour n'est faite
-    1. Désactivation des tax regs SIM et P2P existantes
+    1. Désactivation des tax regs SIM existantes (le P2P est traité en 4)
     2. Mise à jour nom / display name / adresse primaire du SIM
        (pays = colonne "address country")
     3. Création des tax regs SIM : TVA (local=false), SIREN et SIRET (local=true)
        (pays = colonne "tax country")
-    4. Complétion du P2P : relecture puis création des seules tax regs absentes
+    4. Réconciliation du P2P, APRÈS les écritures SIM : création de ce qui
+       manque, puis désactivation de tout ce qui est actif et hors périmètre
 
-Coupa ne propage SIM -> P2P que les tax regs local=false (la TVA). SIREN et
-SIRET doivent être créés explicitement côté P2P. Le script relit toujours le
-P2P avant de créer, pour ne pas doubler ce que la synchronisation a déjà posé.
+Coupa ne propage SIM -> P2P que les tax regs local=false (la TVA), et le fait
+de façon ASYNCHRONE. Nettoyer le P2P avant d'écrire le SIM laissait donc la
+synchronisation ressusciter l'ancien état juste après. D'où la réconciliation
+en fin de traitement, qui rend le résultat indépendant de ce que Coupa a
+repoussé entre-temps.
 
 La logique métier vit dans sim_p2p_core.py, partagée avec app.py.
 

@@ -20,10 +20,13 @@ PARTIELLEMENT : seules les tax regs `local=false` (la TVA) sont propagees.
 SIREN et SIRET (`local=true`) restent cote SIM et doivent etre crees
 explicitement dans le P2P.
 
-D'ou la regle appliquee par create_missing_p2p_tax_regs() : on RELIT toujours
-le P2P avant d'y creer quoi que ce soit. Creer sans relire double la TVA --
-c'est exactement ce que cleanup_p2p_duplicates.py repare sur les fournisseurs
-traites par les anciennes versions du script.
+Surtout, cette repousse est ASYNCHRONE : elle survient quelques secondes apres
+une ecriture SIM et peut RECREER cote P2P des valeurs qu'on vient d'y
+desactiver. L'ordre des operations est donc critique -- on ecrit le SIM
+d'abord, puis on reconcilie le P2P en une seule passe
+(reconcile_p2p_tax_regs). Nettoyer le P2P avant d'ecrire le SIM laisse la
+synchronisation ressusciter l'ancien etat : c'est ce qui produisait les
+doublons que cleanup_p2p_duplicates.py doit reparer.
 
 AUTONOMIE VOLONTAIRE
 --------------------
@@ -55,7 +58,8 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 TIMEOUT         = 30
 MAX_RETRIES     = 4    # tentatives supplementaires sur 429 / 5xx
 DEFAULT_WORKERS = 8    # taille par defaut du pool de connexions HTTP
-SYNC_RECHECK_DELAY = 2 # s -- relecture P2P avant de conclure qu'une TVA manque
+SYNC_SETTLE_DELAY  = 5 # s -- laisser la repousse SIM -> P2P se poser avant
+                       #      de reconcilier (voir reconcile_p2p_tax_regs)
 
 # ---------------------------------------------------------------------------
 # Infrastructure HTTP — copie de coupa_common.py (voir AUTONOMIE VOLONTAIRE)
@@ -391,56 +395,95 @@ def active_tax_reg_keys(p2p_json):
 
 
 
-def create_missing_p2p_tax_regs(session, base_url, token, p2p_id, addr_id,
-                                tax_regs, cc, dry_run):
-    """Cree dans P2P les tax regs que la synchronisation Coupa n'a pas propagees.
+def reconcile_p2p_tax_regs(session, base_url, token, p2p_id, addr_id,
+                           tax_regs, cc, dry_run):
+    """Aligne les tax regs P2P sur l'etat voulu : cree ce qui manque, desactive
+    tout le reste. A appeler APRES les ecritures SIM.
 
-    Coupa ne synchronise SIM -> P2P que les tax registrations `local=false`
-    (la TVA). SIREN et SIRET (`local=true`) restent cote SIM : il faut les
-    creer explicitement dans le P2P.
+    POURQUOI DANS CET ORDRE
+    -----------------------
+    Coupa repousse le SIM vers le P2P de facon ASYNCHRONE, quelques secondes
+    apres une ecriture SIM (mise a jour d'adresse, creation de tax reg). Cette
+    repousse peut RECREER cote P2P des valeurs que l'on vient de desactiver.
 
-    On RELIT toujours le P2P avant de creer : creer une tax reg que la
-    synchronisation a deja posee produit un doublon, exactement ce que
-    cleanup_p2p_duplicates.py doit ensuite reparer.
+    L'ancienne sequence -- desactiver le P2P, puis ecrire le SIM -- laissait
+    donc la synchronisation ressusciter l'ancien etat derriere le script :
+    constate sur le fournisseur 3419, ou trois tax regs desactivees a 23:11:18
+    sont reapparues comme NOUVEAUX enregistrements a 23:11:23, en meme temps
+    que les valeurs voulues => 5 tax regs actives au lieu de 3.
 
-    tax_regs : liste de (number, local, libelle).
+    On inverse donc : on ecrit d'abord le SIM, on laisse la synchronisation se
+    poser, PUIS on reconcilie le P2P en une seule passe. Tout ce qui est actif
+    et hors de l'etat voulu est desactive, quelle que soit son origine.
+
+    Une creation P2P (PUT sans id) est un UPSERT cote Coupa : elle reactive
+    l'enregistrement de meme (number, local, country) au lieu d'en creer un
+    doublon. C'est ce qui rend cette passe idempotente.
+
+    tax_regs : liste de (number, local, libelle) = l'etat voulu.
     """
-    def keys_p2p():
-        r = get_p2p(session, base_url, token, p2p_id)
-        return active_tax_reg_keys(r.json()) if r.status_code == 200 else set()
-
-    existing = keys_p2p()
     lignes, erreurs = [], []
-    relu = False
+    voulus = {(str(n), as_bool(l)) for n, l, _ in tax_regs if n}
 
+    # Laisser la repousse SIM -> P2P se produire avant de faire le menage,
+    # sinon on desactive puis Coupa recree juste apres.
+    if not dry_run:
+        time.sleep(SYNC_SETTLE_DELAY)
+
+    r = get_p2p(session, base_url, token, p2p_id)
+    actifs = active_tax_reg_keys(r.json()) if r.status_code == 200 else set()
+
+    # 1. Creer (ou reactiver) ce qui manque.
     for number, local, libelle in tax_regs:
         if not number:
             continue
-        cle = (str(number), as_bool(local))
-        if cle in existing:
-            lignes.append(f"P2P {libelle}: deja present (sync Coupa)")
+        if (str(number), as_bool(local)) in actifs:
+            lignes.append(f"P2P {libelle}: deja present")
             continue
-
-        # La sync de la TVA (local=false) peut n'etre pas encore visible juste
-        # apres l'ecriture SIM. Une seule relecture differee avant de conclure :
-        # inutile pour local=true, que Coupa ne propage jamais.
-        if not as_bool(local) and not relu and not dry_run:
-            time.sleep(SYNC_RECHECK_DELAY)
-            existing = keys_p2p()
-            relu = True
-            if cle in existing:
-                lignes.append(f"P2P {libelle}: deja present (sync Coupa, differee)")
-                continue
-
         ok = create_p2p_tax_reg(session, base_url, token, p2p_id, addr_id,
                                 number, local, cc, dry_run)
         lignes.append(f"P2P {libelle}: {'cree' if ok else 'ECHEC'} ({number}, pays {cc})")
         if not ok:
             erreurs.append(f"P2P {libelle}")
+
+    # 2. Desactiver tout ce qui est actif et non voulu -- y compris ce que la
+    #    synchronisation vient de recreer avec d'anciennes valeurs.
+    if dry_run:
+        restants = [t for t in _p2p_active_trs(r.json())
+                    if (str(t.get("number")), as_bool(t.get("local"))) not in voulus]
+        for t in restants:
+            lignes.append(f"P2P [DRY RUN] desactivation de {t.get('number')} "
+                          f"(id={t.get('id')}, hors perimetre)")
+        return lignes, erreurs
+
+    r2 = get_p2p(session, base_url, token, p2p_id)
+    if r2.status_code != 200:
+        erreurs.append(f"P2P relecture finale: HTTP {r2.status_code}")
+        return lignes, erreurs
+
+    n_off = 0
+    for t in _p2p_active_trs(r2.json()):
+        if (str(t.get("number")), as_bool(t.get("local"))) in voulus:
+            continue
+        ok = deactivate_p2p_tax_reg(session, base_url, token, p2p_id,
+                                    addr_id, t.get("id"), dry_run)
+        lignes.append(f"P2P desactive {t.get('number')} (id={t.get('id')})"
+                      + ("" if ok else " ECHEC"))
+        if ok:
+            n_off += 1
         else:
-            existing.add(cle)
+            erreurs.append(f"P2P desactivation id={t.get('id')}")
+    if not n_off and not any(l.startswith("P2P desactive") for l in lignes):
+        lignes.append("P2P: rien a desactiver")
 
     return lignes, erreurs
+
+
+def _p2p_active_trs(p2p_json):
+    """Tax regs P2P actives, toutes adresses confondues."""
+    return [t for a in p2p_json.get("supplier-addresses", [])
+            for t in a.get("tax-registrations", []) if is_active(t)]
+
 
 
 def find_p2p_duplicates(p2p_json):
@@ -490,8 +533,11 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
       1. Desactivation des tax regs SIM puis P2P
       2. Maj nom / display name / adresse primaire du SIM
       3. Creation des tax regs SIM (TVA local=false, SIREN/SIRET local=true)
-      4. Completion du P2P : relecture puis creation des seules tax regs
-         absentes. Coupa ne propage que local=false (la TVA).
+      4. Reconciliation du P2P, APRES les ecritures SIM : creation de ce qui
+         manque puis desactivation de tout ce qui est actif et non voulu.
+         Coupa repousse le SIM vers le P2P de facon asynchrone : nettoyer
+         avant d'ecrire laisserait la synchronisation ressusciter l'ancien
+         etat (voir reconcile_p2p_tax_regs).
     """
     log_, erreurs = [], []
 
@@ -550,10 +596,9 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
         n = sum(deactivate_sim_tax_reg(session, base_url, token, val(t, "id"), dry_run)
                 for t in sim_active)
         log_.append(f"SIM: {n}/{len(sim_active)} tax registrations desactivees")
-    if flags.get("tax_reg") and p2p_active and p2p_addr_id:
-        n = sum(deactivate_p2p_tax_reg(session, base_url, token, p2p_id, p2p_addr_id,
-                                       t.get("id"), dry_run) for t in p2p_active)
-        log_.append(f"P2P: {n}/{len(p2p_active)} tax registrations desactivees")
+    # Le P2P n'est PAS nettoye ici : Coupa y repousse le SIM de facon
+    # asynchrone apres nos ecritures et ressusciterait l'ancien etat. Le menage
+    # se fait en fin de traitement, via reconcile_p2p_tax_regs().
 
     # --- Maj adresse / nom ---
     do_addr = flags.get("address") and (
@@ -599,10 +644,10 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
             if not ok:
                 erreurs.append(f"SIM {libelle}: {info}")
 
-        # Coupa ne propage que local=false : SIREN et SIRET doivent etre crees
-        # dans le P2P. On relit d'abord pour ne pas doubler ce qui est deja la.
+        # Reconciliation P2P : cree ce qui manque puis desactive tout le reste,
+        # une fois la repousse SIM -> P2P passee.
         if p2p_addr_id:
-            lignes, errs = create_missing_p2p_tax_regs(
+            lignes, errs = reconcile_p2p_tax_regs(
                 session, base_url, token, p2p_id, p2p_addr_id,
                 tax_regs, tax_cc, dry_run)
             log_.extend(lignes)
