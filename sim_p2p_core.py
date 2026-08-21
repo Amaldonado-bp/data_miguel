@@ -42,7 +42,9 @@ a ces fonctions : les deux implementations sont interchangeables.
 """
 
 import json
+import re
 import time
+from decimal import Decimal, InvalidOperation
 
 import requests
 import urllib3
@@ -173,6 +175,41 @@ def as_list(v):
     if v is None:
         return []
     return v if isinstance(v, list) else [v]
+
+
+_RE_ZEROS_FINAUX = re.compile(r"^-?\d+\.0+$")
+_RE_SCIENTIFIQUE = re.compile(r"^-?\d+(?:\.\d+)?[eE][+-]?\d+$")
+
+
+def as_text(value):
+    """Texte d'une cellule, debarrasse des artefacts numeriques de pandas.
+
+    Les numeros fiscaux (SIRET, SIREN, TVA) et les codes postaux sont du
+    TEXTE, jamais des nombres. Or pandas bascule une colonne entiere en
+    flottant des qu'une seule cellule est vide : le SIRET 708002100012
+    devient alors '708002100012.0', valeur envoyee telle quelle a Coupa.
+    Excel peut aussi stocker un long numero en notation scientifique.
+
+        '708002100012.0'      -> '708002100012'
+        '7.08002100012e+11'   -> '708002100012'
+        'nan' / '' / None     -> None
+        'FR60352191787'       -> inchange
+    """
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s or s.lower() in ("nan", "none", "nat", "null"):
+        return None
+    if _RE_ZEROS_FINAUX.match(s):
+        return s.split(".")[0]
+    if _RE_SCIENTIFIQUE.match(s):
+        try:
+            d = Decimal(s)
+            if d == d.to_integral_value():
+                return format(d.to_integral_value(), "f")
+        except (InvalidOperation, ValueError):
+            pass
+    return s
 
 
 def country_code(value, default=None):

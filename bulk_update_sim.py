@@ -60,7 +60,7 @@ from coupa_common import (                                        # noqa: E402
     make_session, norm_header, print_header, print_summary, resolve_env,
     run_parallel, write_report,
 )
-from sim_p2p_core import process_supplier                         # noqa: E402
+from sim_p2p_core import as_text, process_supplier                # noqa: E402
 
 # Motifs de detection des colonnes du fichier d'entree.
 COLS = {
@@ -133,8 +133,9 @@ def read_rows(path, forced_id_col=None):
         col = mapping.get(champ)
         if not col:
             return None                       # colonne non mappee -> non modifie
-        v = row.get(col)
-        texte = str(v).strip() if v is not None else ""
+        # as_text() retire les artefacts numeriques de pandas : un SIRET lu
+        # dans une colonne devenue flottante vaudrait "708002100012.0".
+        texte = as_text(row.get(col)) or ""
         if champ == "street2":
             # Seul champ ou une cellule vide est un ordre : effacer la ligne 2.
             return texte

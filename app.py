@@ -312,7 +312,9 @@ if _nav_qp and _nav_qp in _NAV_MAP:
 # dossier parent : ce fichier est deploye sur Render depuis un depot dont la
 # racine est ce dossier, le parent n'y existe pas.
 # ─────────────────────────────────────────────────────────────
-from sim_p2p_core import SCOPES_SIM, make_session, process_supplier   # noqa: E402
+from sim_p2p_core import (                                            # noqa: E402
+    SCOPES_SIM, as_text, make_session, process_supplier,
+)
 # ─────────────────────────────────────────────────────────────
 # CONSTANTS
 # ─────────────────────────────────────────────────────────────
@@ -322,10 +324,13 @@ NONE_OPTION      = "- not mapped -"
 # API HELPERS
 # ─────────────────────────────────────────────────────────────
 def _sv(row, col):
+    """Valeur texte d'une cellule. as_text() retire les artefacts numeriques
+    (708002100012.0, notation scientifique) : les numeros fiscaux et codes
+    postaux doivent partir en TEXTE vers Coupa."""
     if not col or col not in row.index: return None
     v = row[col]
     if v is None or (isinstance(v, float) and pd.isna(v)): return None
-    return str(v).strip() or None
+    return as_text(v)
 
 def api_get_token(base_url, client_id, secret):
     """Retourne (token, expiration_epoch, erreur)."""
@@ -826,9 +831,13 @@ with tab1:
         try:
             if uploaded.name.lower().endswith(".csv"):
                 uploaded.seek(0)
-                df = pd.read_csv(uploaded, sep=None, engine="python", encoding="utf-8-sig")
+                # dtype=str IMPERATIF : sans lui, une seule cellule vide fait
+                # basculer la colonne en flottant et un SIRET 708002100012
+                # arrive dans Coupa sous la forme "708002100012.0".
+                df = pd.read_csv(uploaded, sep=None, engine="python",
+                                 dtype=str, encoding="utf-8-sig")
             else:
-                df = pd.read_excel(uploaded)
+                df = pd.read_excel(uploaded, dtype=str)
             df = df.where(pd.notnull(df), None)
         except Exception as e:
             st.error(f"Could not read file: {e}")
