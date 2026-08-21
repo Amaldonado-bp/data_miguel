@@ -251,6 +251,54 @@ def country_code(value, default=None):
 
 
 # ---------------------------------------------------------------------------
+# Contact interne inactif
+# ---------------------------------------------------------------------------
+
+# Nom technique du champ personnalise cote Coupa.
+CHAMP_CONTACT = "ls-internal-contact"
+
+_RE_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def _texte_erreur(r):
+    """Message d'erreur exploitable.
+
+    Coupa echappe l'esperluette dans le JSON brut : r.text contient
+    "L\\u0026S Internal Contact", pas "L&S Internal Contact". Chercher
+    directement dans r.text echoue donc. On redecode le corps avant comparaison.
+    """
+    try:
+        return json.dumps(r.json(), ensure_ascii=False)
+    except ValueError:
+        return r.text
+
+
+def erreur_contact_interne(r):
+    """La reponse denonce-t-elle un L&S Internal Contact inactif ?
+
+    Coupa refuse TOUTE ecriture sur une fiche dont le contact interne designe un
+    utilisateur desactive, meme si l'ecriture ne touche pas ce champ. Le libelle
+    varie selon l'endpoint :
+        "L&S Internal Contact Value is not active."
+        "ls-internal-contact" / "ls_internal_contact"
+        "supplier owner ..."
+    On normalise (minuscules, suppression de tout caractere non alphanumerique)
+    avant de comparer. Sans cela, l'esperluette et les espaces de
+    "L&S Internal Contact" ne correspondaient a aucun motif : le rattrapage
+    existait mais ne se declenchait jamais sur le message reellement renvoye.
+    """
+    t = _RE_NON_ALNUM.sub("", _texte_erreur(r).lower())
+    return "lsinternalcontact" in t or "supplierowner" in t
+
+
+def vider_contact_interne(session, base_url, token, sim_id):
+    """Vide le champ L&S Internal Contact d'une fiche SIM. Retourne ok."""
+    r = request(session, "PUT", f"{base_url}/api/supplier_information/{sim_id}",
+                token, data=json.dumps({"custom-fields": {CHAMP_CONTACT: ""}}))
+    return r.status_code in (200, 201)
+
+
+# ---------------------------------------------------------------------------
 # Appels API — SIM
 # ---------------------------------------------------------------------------
 
@@ -308,14 +356,13 @@ def update_sim(session, base_url, token, sim_id, addr_id,
     if r.status_code in (200, 201):
         return True, f"HTTP {r.status_code}"
 
-    # Coupa refuse la maj quand le supplier owner (ls-internal-contact) est
-    # inactif : on vide le champ et on retente une fois.
-    err = r.text.lower()
-    if "owner" in err or "ls-internal-contact" in err or "ls_internal_contact" in err:
-        payload["custom-fields"] = {"ls-internal-contact": ""}
+    # Contact interne pointant un utilisateur desactive : Coupa bloque toute
+    # ecriture. On vide le champ dans la meme requete et on retente une fois.
+    if erreur_contact_interne(r):
+        payload["custom-fields"] = {CHAMP_CONTACT: ""}
         r2 = request(session, "PUT", url, token, data=json.dumps(payload))
         if r2.status_code in (200, 201):
-            return True, f"HTTP {r2.status_code} (owner vide)"
+            return True, f"HTTP {r2.status_code} (contact interne inactif vide)"
         return False, f"HTTP {r2.status_code}: {r2.text[:250]}"
     return False, f"HTTP {r.status_code}: {r.text[:250]}"
 
@@ -354,6 +401,23 @@ def create_sim_tax_reg(session, base_url, token, sim_id, addr_id, number,
                 }))
     if r.status_code in (200, 201):
         return True, r.json().get("id", "?")
+
+    # Meme blocage possible ici : la creation d'une tax reg est refusee si la
+    # fiche SIM porte un contact interne inactif. On vide puis on retente.
+    if erreur_contact_interne(r):
+        if vider_contact_interne(session, base_url, token, sim_id):
+            r2 = request(session, "POST",
+                         f"{base_url}/api/supplier_information_tax_registrations",
+                         token, data=json.dumps({
+                             "number": number,
+                             "supplier-information-address-id": addr_id,
+                             "supplier-information-id": sim_id,
+                             "active": True, "local": local,
+                             "country": {"code": cc},
+                         }))
+            if r2.status_code in (200, 201):
+                return True, r2.json().get("id", "?")
+            return False, r2.text[:200]
     return False, r.text[:200]
 
 
@@ -707,6 +771,11 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
             "ville"  if data.get("city")    else None,
             "CP"     if data.get("postal")  else None,
             f"pays {addr_cc}" if addr_cc    else None]))
+        if "contact interne inactif" in detail:
+            # Vider ce champ est une modification de donnee : elle doit
+            # apparaitre dans le rapport, pas seulement debloquer l'ecriture.
+            log_.append("ATTENTION : L&S Internal Contact pointait un utilisateur "
+                        "inactif -> champ vide pour permettre la mise a jour")
         log_.append("SIM mis a jour: " + ", ".join(filter(None, [
             f"adresse ({champs_addr})" if do_addr else None,
             "nom" if name else None,
