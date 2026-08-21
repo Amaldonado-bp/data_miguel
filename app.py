@@ -135,6 +135,24 @@ html, body, [class*="css"] {
 .bp-footer span { font-size: 11px; color: rgba(255,255,255,0.45); letter-spacing: 0.03em; }
 .bp-footer img { pointer-events: none; -webkit-user-drag: none; user-select: none; }
 
+/* ── Bandeaux fixes : ne pas les estomper pendant un rerun ──
+   Pendant qu'un script tourne, Streamlit passe ses elements en "stale" et
+   leur applique une opacite reduite. Le bandeau de pied de page, rendu via
+   st.markdown, se retrouve dans un de ces conteneurs et palit avec le reste.
+   L'opacite d'un parent s'applique a tout son sous-arbre et ne peut pas etre
+   annulee sur l'enfant : il faut donc neutraliser le CONTENEUR lui-meme,
+   d'ou le :has(). Plusieurs selecteurs pour couvrir les variantes de DOM
+   selon la version de Streamlit. */
+[data-testid="stElementContainer"]:has(.bp-footer),
+[data-testid="stMarkdown"]:has(.bp-footer),
+[data-testid="stMarkdownContainer"]:has(.bp-footer),
+.element-container:has(.bp-footer),
+.stMarkdown:has(.bp-footer) {
+    opacity: 1 !important;
+    filter: none !important;
+    transition: none !important;
+}
+
 /* ── Custom nav ── */
 .cn-toggle, .cn-api-toggle { display: none; }
 .cn-nav {
