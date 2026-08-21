@@ -51,6 +51,7 @@ from decimal import Decimal, InvalidOperation
 
 import requests
 import urllib3
+from concurrent.futures import ThreadPoolExecutor
 from requests.adapters import HTTPAdapter
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -58,8 +59,11 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 TIMEOUT         = 30
 MAX_RETRIES     = 4    # tentatives supplementaires sur 429 / 5xx
 DEFAULT_WORKERS = 8    # taille par defaut du pool de connexions HTTP
-SYNC_SETTLE_DELAY  = 5 # s -- laisser la repousse SIM -> P2P se poser avant
-                       #      de reconcilier (voir reconcile_p2p_tax_regs)
+# Repousse asynchrone SIM -> P2P : plutot qu'une attente fixe calee sur le pire
+# cas, on relit jusqu'a ce que l'etat P2P soit stable (deux lectures egales).
+SETTLE_POLL_DELAY = 1.5  # s entre deux relectures
+SETTLE_MAX_READS  = 4    # plafond de relectures
+INNER_WORKERS     = 4    # appels independants d'UN fournisseur, en parallele
 
 # ---------------------------------------------------------------------------
 # Infrastructure HTTP — copie de coupa_common.py (voir AUTONOMIE VOLONTAIRE)
@@ -97,7 +101,11 @@ def make_session(workers=DEFAULT_WORKERS):
     la concurrence dépasse la taille du pool par défaut (10).
     """
     session = requests.Session()
-    adapter = HTTPAdapter(pool_connections=workers, pool_maxsize=workers, max_retries=0)
+    # x4 : chaque fournisseur lance en plus quelques appels independants en
+    # parallele (INNER_WORKERS). Sans marge, urllib3 jette les connexions
+    # excedentaires et on reouvre un handshake TLS a chaque fois.
+    taille = max(workers * INNER_WORKERS, 16)
+    adapter = HTTPAdapter(pool_connections=taille, pool_maxsize=taille, max_retries=0)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
@@ -313,12 +321,22 @@ def update_sim(session, base_url, token, sim_id, addr_id,
 
 
 def deactivate_sim_tax_reg(session, base_url, token, tr_id, dry_run):
+    """Retourne (ok, detail).
+
+    Coupa REVALIDE le numero a chaque ecriture, meme quand on ne touche qu'au
+    champ active. Une tax reg mal saisie a l'origine -- typiquement un SIRET
+    enregistre en local=false, donc controle comme un numero de TVA -- est donc
+    IMPOSSIBLE a desactiver par cette voie : Coupa renvoie 400 "Invalid VAT ID
+    format". Ces cas doivent remonter en erreur et non passer inapercus.
+    """
     if dry_run:
-        return True
+        return True, "simulation"
     r = request(session, "PUT",
                 f"{base_url}/api/supplier_information_tax_registrations/{tr_id}",
                 token, data=json.dumps({"id": tr_id, "active": False}))
-    return r.status_code in (200, 201)
+    if r.status_code in (200, 201):
+        return True, f"HTTP {r.status_code}"
+    return False, f"HTTP {r.status_code}: {r.text[:200]}"
 
 
 def create_sim_tax_reg(session, base_url, token, sim_id, addr_id, number,
@@ -395,6 +413,11 @@ def active_tax_reg_keys(p2p_json):
 
 
 
+def _premiere_adresse(p2p_json):
+    addrs = p2p_json.get("supplier-addresses", [])
+    return addrs[0].get("id") if addrs else None
+
+
 def reconcile_p2p_tax_regs(session, base_url, token, p2p_id, addr_id,
                            tax_regs, cc, dry_run):
     """Aligne les tax regs P2P sur l'etat voulu : cree ce qui manque, desactive
@@ -425,58 +448,113 @@ def reconcile_p2p_tax_regs(session, base_url, token, p2p_id, addr_id,
     lignes, erreurs = [], []
     voulus = {(str(n), as_bool(l)) for n, l, _ in tax_regs if n}
 
-    # Laisser la repousse SIM -> P2P se produire avant de faire le menage,
-    # sinon on desactive puis Coupa recree juste apres.
-    if not dry_run:
-        time.sleep(SYNC_SETTLE_DELAY)
+    if dry_run:
+        r = get_p2p(session, base_url, token, p2p_id)
+        if r.status_code != 200:
+            return lignes, [f"P2P relecture: HTTP {r.status_code}"]
+        if addr_id is None:
+            addr_id = _premiere_adresse(r.json())
+        if addr_id is None:
+            return lignes, ["P2P: aucune adresse"]
+        actifs = active_tax_reg_keys(r.json())
+        for number, local, libelle in tax_regs:
+            if not number:
+                continue
+            deja = (str(number), as_bool(local)) in actifs
+            lignes.append(f"P2P {libelle}: " + ("deja present" if deja
+                          else f"[DRY RUN] creation ({number}, pays {cc})"))
+        if r.status_code == 200:
+            for t in _p2p_active_trs(r.json()):
+                if (str(t.get("number")), as_bool(t.get("local"))) not in voulus:
+                    lignes.append(f"P2P [DRY RUN] desactivation de {t.get('number')} "
+                                  f"(id={t.get('id')}, hors perimetre)")
+        return lignes, erreurs
 
-    r = get_p2p(session, base_url, token, p2p_id)
-    actifs = active_tax_reg_keys(r.json()) if r.status_code == 200 else set()
+    # Attendre que la repousse SIM -> P2P se soit posee, sans attente fixe.
+    r, actifs = lire_p2p_stable(session, base_url, token, p2p_id)
+    if actifs is None:
+        return lignes, [f"P2P relecture: HTTP {r.status_code}"]
+    if addr_id is None:
+        addr_id = _premiere_adresse(r.json())
+    if addr_id is None:
+        return lignes, ["P2P: aucune adresse"]
 
-    # 1. Creer (ou reactiver) ce qui manque.
-    for number, local, libelle in tax_regs:
-        if not number:
-            continue
-        if (str(number), as_bool(local)) in actifs:
-            lignes.append(f"P2P {libelle}: deja present")
-            continue
-        ok = create_p2p_tax_reg(session, base_url, token, p2p_id, addr_id,
-                                number, local, cc, dry_run)
-        lignes.append(f"P2P {libelle}: {'cree' if ok else 'ECHEC'} ({number}, pays {cc})")
-        if not ok:
-            erreurs.append(f"P2P {libelle}")
+    # 1. Creer (ou reactiver) ce qui manque -- appels independants, en parallele.
+    a_creer = [(n, l, lib) for n, l, lib in tax_regs
+               if n and (str(n), as_bool(l)) not in actifs]
+    for n, l, lib in tax_regs:
+        if n and (str(n), as_bool(l)) in actifs:
+            lignes.append(f"P2P {lib}: deja present")
+    if a_creer:
+        oks = en_parallele([
+            (lambda n=n, l=l: create_p2p_tax_reg(session, base_url, token, p2p_id,
+                                                 addr_id, n, l, cc, dry_run))
+            for n, l, _ in a_creer])
+        for (n, l, lib), ok in zip(a_creer, oks):
+            lignes.append(f"P2P {lib}: {'cree' if ok else 'ECHEC'} ({n}, pays {cc})")
+            if not ok:
+                erreurs.append(f"P2P {lib}")
+        # Nos creations changent l'etat : il faut relire avant de faire le menage.
+        r = get_p2p(session, base_url, token, p2p_id)
+        if r.status_code != 200:
+            erreurs.append(f"P2P relecture finale: HTTP {r.status_code}")
+            return lignes, erreurs
 
     # 2. Desactiver tout ce qui est actif et non voulu -- y compris ce que la
     #    synchronisation vient de recreer avec d'anciennes valeurs.
-    if dry_run:
-        restants = [t for t in _p2p_active_trs(r.json())
-                    if (str(t.get("number")), as_bool(t.get("local"))) not in voulus]
-        for t in restants:
-            lignes.append(f"P2P [DRY RUN] desactivation de {t.get('number')} "
-                          f"(id={t.get('id')}, hors perimetre)")
+    en_trop = [t for t in _p2p_active_trs(r.json())
+               if (str(t.get("number")), as_bool(t.get("local"))) not in voulus]
+    if not en_trop:
+        lignes.append("P2P: rien a desactiver")
         return lignes, erreurs
 
-    r2 = get_p2p(session, base_url, token, p2p_id)
-    if r2.status_code != 200:
-        erreurs.append(f"P2P relecture finale: HTTP {r2.status_code}")
-        return lignes, erreurs
-
-    n_off = 0
-    for t in _p2p_active_trs(r2.json()):
-        if (str(t.get("number")), as_bool(t.get("local"))) in voulus:
-            continue
-        ok = deactivate_p2p_tax_reg(session, base_url, token, p2p_id,
-                                    addr_id, t.get("id"), dry_run)
+    oks = en_parallele([
+        (lambda tid=t.get("id"): deactivate_p2p_tax_reg(session, base_url, token,
+                                                        p2p_id, addr_id, tid, dry_run))
+        for t in en_trop])
+    for t, ok in zip(en_trop, oks):
         lignes.append(f"P2P desactive {t.get('number')} (id={t.get('id')})"
                       + ("" if ok else " ECHEC"))
-        if ok:
-            n_off += 1
-        else:
+        if not ok:
             erreurs.append(f"P2P desactivation id={t.get('id')}")
-    if not n_off and not any(l.startswith("P2P desactive") for l in lignes):
-        lignes.append("P2P: rien a desactiver")
 
     return lignes, erreurs
+
+
+def en_parallele(taches):
+    """Execute des callables sans argument en parallele, resultats DANS L'ORDRE.
+
+    Les appels d'un meme fournisseur (desactiver 3 tax regs, en creer 3) sont
+    independants : les enchainer en serie coute ~1 s chacun pour rien.
+    """
+    if len(taches) <= 1:
+        return [t() for t in taches]
+    with ThreadPoolExecutor(max_workers=min(INNER_WORKERS, len(taches))) as pool:
+        return [f.result() for f in [pool.submit(t) for t in taches]]
+
+
+def lire_p2p_stable(session, base_url, token, p2p_id):
+    """Relit le P2P jusqu'a ce que l'ensemble des tax regs actives soit stable.
+
+    Coupa repousse le SIM vers le P2P quelques secondes apres une ecriture SIM.
+    Lire trop tot, c'est rater ce qu'il vient de recreer et laisser des tax regs
+    actives en trop. Une attente fixe calee sur le pire cas fait perdre du temps
+    a tout le monde ; on relit donc jusqu'a obtenir deux lectures identiques.
+
+    Retourne (reponse, cles_actives) ou (reponse, None) si la lecture echoue.
+    """
+    precedent, r = None, None
+    for essai in range(SETTLE_MAX_READS):
+        r = get_p2p(session, base_url, token, p2p_id)
+        if r.status_code != 200:
+            return r, None
+        cles = active_tax_reg_keys(r.json())
+        if precedent is not None and cles == precedent:
+            return r, cles
+        precedent = cles
+        if essai < SETTLE_MAX_READS - 1:
+            time.sleep(SETTLE_POLL_DELAY)
+    return r, precedent
 
 
 def _p2p_active_trs(p2p_json):
@@ -569,14 +647,9 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
     sim_active  = [t for t in as_list(val(sim_addr, "supplier_information_tax_registrations"))
                    if is_active(t)]
 
-    r2 = get_p2p(session, base_url, token, p2p_id)
-    if r2.status_code != 200:
-        return False, {"error": f"GET P2P: HTTP {r2.status_code}"}
-    p2p_addrs   = r2.json().get("supplier-addresses", [])
-    p2p_addr    = p2p_addrs[0] if p2p_addrs else None
-    p2p_addr_id = p2p_addr.get("id") if p2p_addr else None
-    p2p_active  = [t for t in (p2p_addr.get("tax-registrations", []) if p2p_addr else [])
-                   if is_active(t)]
+    # Le P2P n'est pas lu ici : reconcile_p2p_tax_regs() le fait lui-meme, plus
+    # tard, quand la repousse SIM -> P2P s'est posee. Un GET de plus a ce stade
+    # ne servirait qu'a recuperer l'id d'adresse -- ~1,8 s par fournisseur.
 
     # Deux pays distincts : celui de l'adresse et celui des tax registrations.
     # Ils peuvent differer (etablissement dans un pays, immatriculation fiscale
@@ -593,9 +666,20 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
 
     # --- Desactivation des tax regs existantes ---
     if flags.get("tax_reg") and sim_active:
-        n = sum(deactivate_sim_tax_reg(session, base_url, token, val(t, "id"), dry_run)
-                for t in sim_active)
-        log_.append(f"SIM: {n}/{len(sim_active)} tax registrations desactivees")
+        res = en_parallele([
+            (lambda tid=val(t, "id"): deactivate_sim_tax_reg(session, base_url,
+                                                             token, tid, dry_run))
+            for t in sim_active])
+        n_ok = sum(1 for ok, _ in res if ok)
+        log_.append(f"SIM: {n_ok}/{len(sim_active)} tax registrations desactivees")
+        # Un echec de desactivation laisse une tax reg active en trop : il doit
+        # etre visible dans le rapport, pas noye dans un compteur.
+        for t, (ok, detail) in zip(sim_active, res):
+            if not ok:
+                msg = (f"SIM desactivation impossible de {val(t, 'number')} "
+                       f"(id={val(t, 'id')}, local={val(t, 'local')}) : {detail}")
+                log_.append(f"  [ERREUR] {msg}")
+                erreurs.append(msg)
     # Le P2P n'est PAS nettoye ici : Coupa y repousse le SIM de facon
     # asynchrone apres nos ecritures et ressusciterait l'ancien etat. Le menage
     # se fait en fin de traitement, via reconcile_p2p_tax_regs().
@@ -633,25 +717,22 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
                 (data.get("siren"), True,  "SIREN"),
                 (data.get("siret"), True,  "SIRET")]
     if flags.get("tax_reg"):
-        for number, local, libelle in tax_regs:
-            if not number:
-                continue
-            ok, info = create_sim_tax_reg(session, base_url, token, sim_id,
-                                          sim_addr_id, number, local,
-                                          tax_cc, dry_run)
-            log_.append(f"SIM {libelle}: {'cree' if ok else 'ECHEC'} "
-                        f"({number}, pays {tax_cc})")
+        a_creer = [(n, l, lib) for n, l, lib in tax_regs if n]
+        res = en_parallele([
+            (lambda n=n, l=l: create_sim_tax_reg(session, base_url, token, sim_id,
+                                                 sim_addr_id, n, l, tax_cc, dry_run))
+            for n, l, _ in a_creer])
+        for (n, l, lib), (ok, info) in zip(a_creer, res):
+            log_.append(f"SIM {lib}: {'cree' if ok else 'ECHEC'} ({n}, pays {tax_cc})")
             if not ok:
-                erreurs.append(f"SIM {libelle}: {info}")
+                erreurs.append(f"SIM {lib}: {info}")
 
         # Reconciliation P2P : cree ce qui manque puis desactive tout le reste,
         # une fois la repousse SIM -> P2P passee.
-        if p2p_addr_id:
-            lignes, errs = reconcile_p2p_tax_regs(
-                session, base_url, token, p2p_id, p2p_addr_id,
-                tax_regs, tax_cc, dry_run)
-            log_.extend(lignes)
-            erreurs.extend(errs)
+        lignes, errs = reconcile_p2p_tax_regs(
+            session, base_url, token, p2p_id, None, tax_regs, tax_cc, dry_run)
+        log_.extend(lignes)
+        erreurs.extend(errs)
 
     return len(erreurs) == 0, {"sim_id": sim_id, "sim_name": sim_name,
                                "log": log_, "errors": erreurs}

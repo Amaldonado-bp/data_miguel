@@ -14,6 +14,7 @@ import os
 import base64
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -223,6 +224,9 @@ for k, v in {
 # La navigation entre onglets recharge la page : c'est le sessionStorage du
 # navigateur, rafraichi a chaque action de l'utilisateur, qui porte la session.
 IDLE_TIMEOUT = 5 * 60
+
+# Fournisseurs traites en parallele depuis l'interface.
+UI_WORKERS = 8
 
 # ─────────────────────────────────────────────────────────────
 # ESPACE DE TRAVAIL PERSISTANT
@@ -462,7 +466,7 @@ def auto_map(df):
 # CORE PROCESSING
 # Adaptateur : traduit (mapping, row) de l'UI en dict pour sim_p2p_core.
 # ─────────────────────────────────────────────────────────────
-_SESSION = make_session()
+_SESSION = make_session(UI_WORKERS)
 
 def process_one(base_url, token, p2p_id, mapping, row, flags, dry_run):
     data = {champ: _sv(row, mapping.get(champ)) for champ in
@@ -1015,29 +1019,52 @@ with tab3:
         table_ph  = st.empty()
         results   = []
 
+        # Chaque fournisseur coute une dizaine de secondes d'appels Coupa. En
+        # serie, 25 fournisseurs prennent plusieurs minutes ; on les traite donc
+        # en parallele. Les threads n'appellent QUE process_one : tout ce qui
+        # touche a st.* reste dans le thread principal, via as_completed.
+        a_traiter = []
         for i, (_, row) in enumerate(df_run.iterrows()):
             raw = row.get(mapping.get("p2p_id", ""), None)
             if raw is None or (isinstance(raw, float) and pd.isna(raw)):
                 continue
             try:   p2p_id = str(int(float(str(raw))))
             except Exception: p2p_id = str(raw).strip()
+            a_traiter.append((i, p2p_id, row))
 
-            status_ph.caption(f"P2P {p2p_id} · {i+1} / {n_total}")
+        n_total = len(a_traiter) or 1
+        lignes  = {}
+
+        def _traiter(p2p_id, row):
             try:
-                ok, detail = process_one(burl, token, p2p_id, mapping, row, flags, dry_run)
+                return process_one(burl, token, p2p_id, mapping, row, flags, dry_run)
             except Exception as exc:
-                ok, detail = False, {"error": str(exc)}
+                return False, {"error": str(exc)}
 
-            results.append({
-                "P2P ID":   p2p_id,
-                "SIM ID":   detail.get("sim_id",  "—"),
-                "Supplier": detail.get("sim_name", "—"),
-                "Status":   "OK" if ok else "Error",
-                "Detail":   (" / ".join(detail.get("log", [])) if ok
-                             else detail.get("error", "—")),
-            })
-            progress.progress((i + 1) / n_total)
-            table_ph.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
+        with ThreadPoolExecutor(max_workers=UI_WORKERS) as pool:
+            futures = {pool.submit(_traiter, pid, row): (i, pid)
+                       for i, pid, row in a_traiter}
+            fait = 0
+            for fut in as_completed(futures):
+                i, p2p_id = futures[fut]
+                ok, detail = fut.result()
+                lignes[i] = {
+                    "P2P ID":   p2p_id,
+                    "SIM ID":   detail.get("sim_id",  "—"),
+                    "Supplier": detail.get("sim_name", "—"),
+                    "Status":   "OK" if ok else "Error",
+                    "Detail":   (" / ".join(detail.get("log", [])) if ok
+                                 else detail.get("error", "—")),
+                }
+                fait += 1
+                status_ph.caption(f"{fait} / {n_total} processed")
+                progress.progress(fait / n_total)
+                # Le tableau suit l'ordre du fichier, pas l'ordre d'arrivee.
+                results = [lignes[k] for k in sorted(lignes)]
+                table_ph.dataframe(pd.DataFrame(results), use_container_width=True,
+                                   hide_index=True)
+
+        results = [lignes[k] for k in sorted(lignes)]
 
         n_ok  = sum(1 for r in results if r["Status"] == "OK")
         n_err = len(results) - n_ok
