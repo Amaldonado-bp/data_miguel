@@ -13,6 +13,7 @@ import io
 import os
 import base64
 import time
+import uuid
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -195,6 +196,7 @@ for k, v in {
     "df": None, "col_mapping": {}, "update_flags": {},
     "results": [], "page": "Home", "connect_error": "",
     "token_exp": 0,          # epoch d'expiration du token OAuth Coupa
+    "upload_name": "",
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
@@ -204,12 +206,70 @@ for k, v in {
 # navigateur, rafraichi a chaque action de l'utilisateur, qui porte la session.
 IDLE_TIMEOUT = 5 * 60
 
+# ─────────────────────────────────────────────────────────────
+# ESPACE DE TRAVAIL PERSISTANT
+# Le formulaire de connexion et les onglets sont du HTML : les valider
+# recharge la page, et Streamlit repart sur une session vierge. Le fichier
+# televerse et le mapping de colonnes seraient donc perdus a chaque
+# connexion ou changement d'onglet.
+#
+# On les conserve cote SERVEUR dans un cache partage entre sessions, indexe
+# par un identifiant d'espace de travail (cid) qui, lui, voyage dans l'URL et
+# le sessionStorage du navigateur. Purge automatique au bout d'une heure.
+# ─────────────────────────────────────────────────────────────
+WORKSPACE_TTL = 60 * 60
+
+
+@st.cache_resource(show_spinner=False)
+def _workspaces():
+    return {}
+
+
+def _workspace_prune(store):
+    perimes = [k for k, v in store.items()
+               if time.time() - v.get("ts", 0) > WORKSPACE_TTL]
+    for k in perimes:
+        store.pop(k, None)
+
+
+def _workspace_save():
+    """Sauve le travail en cours. Appele en fin de script."""
+    cid = st.session_state.get("cid")
+    if not cid or st.session_state.get("df") is None:
+        return
+    _workspaces()[cid] = {
+        "df":            st.session_state.df,
+        "col_mapping":   st.session_state.col_mapping,
+        "update_flags":  st.session_state.update_flags,
+        "results":       st.session_state.results,
+        "upload_name":   st.session_state.get("upload_name", ""),
+        "ts":            time.time(),
+    }
+
 
 def _clear_session(msg=""):
     st.session_state.token      = None
     st.session_state.token_exp  = 0
     st.session_state.connected  = False
     st.session_state.connect_error = msg
+
+# Identifiant d'espace de travail : fourni par l'URL lors d'un rechargement,
+# genere sinon. C'est la cle qui permet de retrouver le fichier et le mapping.
+_qp_cid = st.query_params.get("cid", "")
+if "cid" not in st.session_state:
+    st.session_state.cid = _qp_cid or uuid.uuid4().hex
+elif _qp_cid and _qp_cid != st.session_state.cid:
+    st.session_state.cid = _qp_cid
+
+_store = _workspaces()
+_workspace_prune(_store)
+_saved = _store.get(st.session_state.cid)
+if _saved and st.session_state.df is None:
+    st.session_state.df           = _saved.get("df")
+    st.session_state.col_mapping  = _saved.get("col_mapping", {})
+    st.session_state.update_flags = _saved.get("update_flags", {})
+    st.session_state.results      = _saved.get("results", [])
+    st.session_state.upload_name  = _saved.get("upload_name", "")
 
 # Handle navigation from mini nav icon clicks (query param ?nav=xxx)
 _NAV_MAP = {
@@ -292,6 +352,12 @@ if st.query_params.get("api_logout") == "1":
     _reason = st.query_params.get("why", "idle")
     _clear_session("Session expired after 5 minutes of inactivity."
                    if _reason == "idle" else "Session expired, please reconnect.")
+    # Session fermee = espace de travail abandonne : on ne garde pas les
+    # donnees fournisseurs d'un utilisateur parti.
+    _workspaces().pop(st.session_state.get("cid", ""), None)
+    st.session_state.df = None
+    st.session_state.col_mapping = {}
+    st.session_state.upload_name = ""
     _ln = st.query_params.get("ln", "")
     if _ln and _ln in _NAV_MAP:
         st.session_state.page = _NAV_MAP[_ln]
@@ -399,6 +465,8 @@ _NAV_REVERSE  = {v: k for k, v in _NAV_MAP.items()}
 _py_nav_key   = _NAV_REVERSE.get(page, "home")
 _py_token_exp = float(st.session_state.get("token_exp") or 0)
 _py_idle_ms   = IDLE_TIMEOUT * 1000
+_py_cid       = st.session_state.get("cid", "")
+_py_has_data  = "true" if st.session_state.get("df") is not None else "false"
 
 st.iframe(f"""<script>
 (function() {{
@@ -409,11 +477,19 @@ st.iframe(f"""<script>
   var pyUrl       = "{_py_base_url}";
   var pyExp       = {_py_token_exp};      // expiration du token OAuth (epoch, s)
   var pyNavKey    = "{_py_nav_key}";
+  var pyCid       = "{_py_cid}";          // identifiant d'espace de travail
+  var pyHasData   = {_py_has_data};       // un fichier est-il charge cote serveur ?
   var IDLE_MS     = {_py_idle_ms};        // inactivite maximale
+
+  // Le cid rattache la page a son espace de travail (fichier televerse +
+  // mapping), conserve cote serveur. Python fait autorite des qu'il detient
+  // reellement les donnees ; sinon on rejoue celui du navigateur.
+  var cid = SS.getItem('__bsync_cid');
+  if (pyHasData || !cid) {{ cid = pyCid; SS.setItem('__bsync_cid', cid); }}
 
   function now()   {{ return Date.now(); }}
   function wipe()  {{
-    ['tok','url','nav','exp','last'].forEach(function(k) {{ SS.removeItem('__bsync_' + k); }});
+    ['tok','url','nav','exp','last','cid'].forEach(function(k) {{ SS.removeItem('__bsync_' + k); }});
     SS.removeItem(KEY + 'api_sec');       // le secret ne survit pas a la session
   }}
   function touch() {{ SS.setItem('__bsync_last', String(now())); }}
@@ -450,13 +526,23 @@ st.iframe(f"""<script>
         parent.location.href = '?api_restore=1&rn=' + encodeURIComponent(pyNavKey)
                              + '&rt=' + encodeURIComponent(tok)
                              + '&ru=' + encodeURIComponent(url)
-                             + '&re=' + encodeURIComponent(String(exp));
+                             + '&re=' + encodeURIComponent(String(exp))
+                             + '&cid=' + encodeURIComponent(cid);
       }}
       return;
     }}
   }}
 
-  if (!pyConnected && !pyToken) wipe();
+  // Pas encore connecte mais un espace de travail existe cote navigateur :
+  // on recharge une fois avec ce cid pour recuperer fichier et mapping.
+  // Cas typique : on televerse et on mappe AVANT de saisir les credentials.
+  if (!pyConnected && !pyHasData && cid && cid !== pyCid) {{
+    parent.location.href = '?nav=' + encodeURIComponent(pyNavKey)
+                         + '&cid=' + encodeURIComponent(cid);
+    return;
+  }}
+
+  if (!pyConnected && !pyToken) SS.removeItem('__bsync_tok');
 
   // --- Suivi d'activite + fermeture automatique apres inactivite ---
   if (pyConnected) {{
@@ -603,11 +689,11 @@ st.markdown(f"""
 <input type="checkbox" id="cn-api"    class="cn-api-toggle">
 <nav class="cn-nav">
   <label for="cn-toggle" class="cn-btn">{_SVG_MENU}</label>
-  <a href="?nav=cleansing" target="_self" class="{_ac_c}">
+  <a href="?nav=cleansing&amp;cid={_py_cid}" target="_self" class="{_ac_c}">
     <div class="cn-icon">{_SVG_BROOM}</div>
     <span class="cn-label">Supplier Data Cleansing</span>
   </a>
-  <a href="?nav=migration" target="_self" class="{_ac_m}">
+  <a href="?nav=migration&amp;cid={_py_cid}" target="_self" class="{_ac_m}">
     <div class="cn-icon">{_SVG_UPLOAD}</div>
     <span class="cn-label">Supplier Data Upload</span>
   </a>
@@ -618,6 +704,7 @@ st.markdown(f"""
   <form class="cn-api-form" method="get" action="">
     <input type="hidden" name="api_connect" value="1">
     <input type="hidden" name="nav_page" value="{_py_nav_key}">
+    <input type="hidden" name="cid" value="{_py_cid}">
     <span class="cn-fl">Instance URL</span>
     <input type="text"     name="api_url" value="{_api_url_val}" placeholder="https://client.coupahost.com"
            onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()" onkeypress="event.stopPropagation()">
@@ -730,7 +817,18 @@ with tab1:
             df = pd.DataFrame()
 
         st.session_state.df = df
-        st.caption(f"{len(df)} rows · {len(df.columns)} columns · {uploaded.name}")
+        st.session_state.upload_name = uploaded.name
+
+    # Le fichier peut venir du widget (televersement) OU de l'espace de travail
+    # restaure apres un rechargement de page (connexion API, changement
+    # d'onglet). Dans les deux cas on affiche apercu et mapping.
+    df = st.session_state.get("df")
+    if df is not None:
+        _fname = st.session_state.get("upload_name", "")
+        st.caption(f"{len(df)} rows · {len(df.columns)} columns"
+                   + (f" · {_fname}" if _fname else ""))
+        if not uploaded:
+            st.caption("↻ File and mapping restored from your previous step.")
 
         with st.expander("Preview", expanded=True):
             st.dataframe(df.head(), use_container_width=True)
@@ -738,11 +836,14 @@ with tab1:
         st.subheader("Column Mapping")
         st.caption("Auto-detected, review and adjust if needed.")
 
-        auto = auto_map(df)
-        opts = [NONE_OPTION] + list(df.columns)
+        auto  = auto_map(df)
+        saved = st.session_state.get("col_mapping") or {}
+        opts  = [NONE_OPTION] + list(df.columns)
 
         def _sel(label, field, req=False):
-            default = auto.get(field)
+            # Un mapping deja valide par l'utilisateur prime sur l'auto-detection :
+            # apres un rechargement de page, ses choix sont conserves.
+            default = saved.get(field) or auto.get(field)
             idx = opts.index(default) if default in opts else 0
             return st.selectbox(f"{label}{' *' if req else ''}", opts,
                                 index=idx, key=f"col_{field}")
@@ -800,15 +901,18 @@ with tab2:
     st.write("Select the fields to update. Only checked items will be modified in Coupa.")
     st.divider()
 
+    _f = st.session_state.get("update_flags") or {}
     c1, c2 = st.columns(2)
     with c1:
         upd_addr = st.checkbox(
-            "Address  (street line 1 & 2, city, postal code, address country)", value=True)
-        upd_tax  = st.checkbox("Tax registrations  (VAT / SIREN / SIRET)", value=True)
+            "Address  (street line 1 & 2, city, postal code, address country)",
+            value=_f.get("address", True))
+        upd_tax  = st.checkbox("Tax registrations  (VAT / SIREN / SIRET)",
+                               value=_f.get("tax_reg", True))
     with c2:
-        upd_name   = st.checkbox("Name", value=False)
-        upd_dname  = st.checkbox("Display Name", value=False)
-        upd_status = st.checkbox("Status  (Active / Inactive)", value=False)
+        upd_name   = st.checkbox("Name", value=_f.get("name", False))
+        upd_dname  = st.checkbox("Display Name", value=_f.get("display_name", False))
+        upd_status = st.checkbox("Status  (Active / Inactive)", value=_f.get("status", False))
 
     st.session_state.update_flags = {
         "address": upd_addr, "tax_reg": upd_tax,
@@ -931,6 +1035,10 @@ with tab3:
         st.dataframe(pd.DataFrame(st.session_state.results),
                      use_container_width=True, hide_index=True)
 
+
+# Sauvegarde du travail en cours : survivra au prochain rechargement de page
+# (connexion API, changement d'onglet).
+_workspace_save()
 
 # ═════════════════════════════════════════════════════════════
 # FOOTER
