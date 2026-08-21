@@ -1,526 +1,216 @@
 """
-Bulk update Coupa SIM + P2P (Supplier Information Management)
--------------------------------------------------------------
-Entrée : fichier Excel avec P2P ID (col B) — le SIM ID est résolu automatiquement
-         via GET /api/supplier_information?supplier_id={p2p_id}
+Bulk update Coupa SIM + P2P
+============================
+Entrée : Excel / CSV avec une colonne de P2P ID — le SIM est résolu
+automatiquement via GET /api/supplier_information?supplier_id={p2p_id}.
 
-Pour chaque ligne :
-  STEP 1 : Désactivation tax regs SIM (adresse Primary)
-  STEP 2 : Désactivation tax regs P2P (première adresse)
-  STEP 3 : Màj adresse SIM + création 3 tax regs SIM (TVA/SIREN/SIRET)
-  STEP 4 : Création tax regs P2P manquantes (sync auto Coupa couvre local=False,
-            on crée explicitement ce qui n'a pas été auto-synced)
+Colonnes reconnues (noms détectés souplement, toutes optionnelles sauf le P2P ID) :
+    p2p id, name, display name, siren, siret, tva/vat,
+    adresse/street, ville/city, code postal, active
+    address country   pays de l'adresse SIM        (aussi : pays / country)
+    tax country       pays des tax registrations   (FR par défaut si absente)
 
-Règle ls-internal-contact (SIM) :
-  - Login ABAQUE_LOGIN (défini dans .env) -> remplacé par NCOUTURE_USER_ID
-  - Autre user inactif -> vider le champ
-  - User actif -> conserver
+Pour chaque fournisseur :
+    0. Si la colonne Active vaut Non/No/False : passage du P2P en inactive
+       et ON PASSE AU SUIVANT — aucune autre mise à jour n'est faite
+    1. Désactivation des tax regs SIM et P2P existantes
+    2. Mise à jour nom / display name / adresse primaire du SIM
+       (pays = colonne "address country")
+    3. Création des tax regs SIM : TVA (local=false), SIREN et SIRET (local=true)
+       (pays = colonne "tax country")
+
+Aucune tax reg n'est créée côté P2P : Coupa propage automatiquement le SIM
+vers le P2P.
+
+La logique métier vit dans sim_p2p_core.py, partagée avec app.py.
+
+CREDENTIALS : environments.xlsx, garde-fou --env TEST par défaut.
+GARDE-FOU   : sans --execute, DRY RUN — aucune écriture.
+
+Exemples
+--------
+    python bulk_update_sim.py --list-envs
+    python bulk_update_sim.py                          TEST, dry run
+    python bulk_update_sim.py --execute                TEST, reel
+    python bulk_update_sim.py --env PROD --execute     PROD, REEL
+    python bulk_update_sim.py --limit 1 --execute      1 fournisseur
+    python bulk_update_sim.py --no-tax-reg --execute   adresse/nom seulement
 """
 
 import argparse
-import requests
-import pandas as pd
-import json
-import sys
 import os
-import shutil
-import tempfile
-import urllib3
-from datetime import datetime
-from dotenv import load_dotenv
-
-load_dotenv()
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import sys
+from collections import Counter
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(SCRIPT_DIR))
 
-# ============================================================
-#  CONFIGURATION — variables lues depuis le fichier .env
-# ============================================================
-BASE_URL      = os.environ.get("COUPA_BASE_URL", "")
-CLIENT_ID     = os.environ.get("COUPA_CLIENT_ID", "")
-CLIENT_SECRET = os.environ.get("COUPA_CLIENT_SECRET", "")
+from coupa_common import (                                        # noqa: E402
+    SCOPES_SIM, add_standard_args, clean_id, get_token, load_dataframe, log,
+    make_session, norm_header, print_header, print_summary, resolve_env,
+    run_parallel, write_report,
+)
+from sim_p2p_core import process_supplier                         # noqa: E402
 
-# --- Gardes-fous ---
-DRY_RUN        = False  # True = aucune écriture, affichage uniquement
-TEST_FIRST_ROW = False  # True = traiter uniquement la 1ère ligne de données
-# ============================================================
-
-SCOPES = " ".join([
-    "core.supplier_information_sites.read",
-    "core.supplier_information_sites.write",
-    "core.supplier_information_tax_registrations.delete",
-    "core.supplier_information_tax_registrations.read",
-    "core.supplier_information_tax_registrations.write",
-    "core.supplier.read",
-    "core.supplier.write",
-    "core.common.read",
-    "core.common.write",
-])
-
-COUNTRY_CODES = {
-    "FRANCE": "FR", "ALLEMAGNE": "DE", "GERMANY": "DE",
-    "ESPAGNE": "ES", "SPAIN": "ES",
-    "ITALIE": "IT", "ITALY": "IT",
-    "ROYAUME-UNI": "GB", "UK": "GB",
-    "BELGIQUE": "BE", "BELGIUM": "BE",
-    "SUISSE": "CH", "SWITZERLAND": "CH",
-    "PAYS-BAS": "NL", "NETHERLANDS": "NL",
-    "PORTUGAL": "PT", "AUTRICHE": "AT", "AUSTRIA": "AT",
-    "POLOGNE": "PL", "POLAND": "PL",
-    "USA": "US", "ETATS-UNIS": "US", "UNITED STATES": "US",
+# Motifs de detection des colonnes du fichier d'entree.
+COLS = {
+    "p2p_id":       [r'p2p.*id', r'coupa.*id', r'supplier.*id', r'^p2p$', r'^id$'],
+    "name":         [r'^name$', r'^nom$', r'raison.{0,5}sociale'],
+    "display_name": [r'display.{0,5}name', r'nom.{0,5}affich'],
+    "street":       [r'adresse.{0,5}(n|rue|1)', r'^rue$', r'^street', r'adresse\b'],
+    "city":         [r'^ville$', r'^city$'],
+    "postal":       [r'code.{0,5}postal', r'postal.{0,5}code', r'\bcp\b', r'zip'],
+    # Deux pays distincts. Les motifs "address country" / "tax country" passent
+    # en premier ; ^pays$ / ^country$ restent acceptes pour l'adresse afin que
+    # les anciens fichiers continuent de fonctionner.
+    "address_country": [r'address.*country', r'pays.*adresse', r'adresse.*pays',
+                        r'^pays$', r'^country$'],
+    "tax_country":     [r'tax.*country', r'pays.*(tva|fiscal|taxe)',
+                        r'(tva|fiscal|taxe).*pays'],
+    "tva":          [r'\btva\b', r'\bvat\b'],
+    "siren":        [r'\bsiren\b'],
+    "siret":        [r'\bsiret\b'],
+    "active_raw":   [r'\bactive\b', r'\bactif\b'],
 }
 
-SIM_FIELDS = (
-    '["id","status","name","supplier_id",'
-    '{"custom_fields":["ls_internal_contact"]},'
-    '{"supplier_information_addresses":["id","kind","street_address","street_address2",'
-    '"city","postal_code","state",{"country":["id","code","name"]},'
-    '{"supplier_information_tax_registrations":["id","number","active","local",'
-    '{"country":["code"]}]}]}]'
-)
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+def map_columns(df):
+    """{champ: nom de colonne}. Les champs introuvables valent None.
 
-def _val(d, *keys):
-    """Cherche une clé sous forme underscore OU hyphen dans un dict."""
-    for key in keys:
-        for k in (key, key.replace("_", "-")):
-            if k in d:
-                return d[k]
-    return None
-
-
-def _str(v):
-    if v is None:
-        return ""
-    return str(v).strip()
+    Attribution EXCLUSIVE : une colonne deja prise par un champ ne peut plus
+    etre revendiquee par un autre. Sans cela une colonne "PAYS TVA" serait a la
+    fois le pays des tax regs et le numero de TVA.
+    """
+    import re
+    mapping, pris = {}, set()
+    for champ, motifs in COLS.items():
+        trouve = None
+        for motif in motifs:
+            for col in df.columns:
+                if col not in pris and re.search(motif, norm_header(col)):
+                    trouve = col
+                    break
+            if trouve:
+                break
+        if trouve:
+            pris.add(trouve)
+        mapping[champ] = trouve
+    return mapping
 
 
-def _is_active(tr):
-    raw = tr.get("active") if isinstance(tr, dict) else None
-    return raw is True or str(raw).lower() == "true"
+def read_rows(path, forced_id_col=None):
+    """Retourne {p2p_id: data} en conservant l'ordre du fichier."""
+    df = load_dataframe(path)
+    mapping = map_columns(df)
+    if forced_id_col:
+        mapping["p2p_id"] = forced_id_col
+    if not mapping["p2p_id"]:
+        sys.exit("[ERREUR] Colonne P2P ID introuvable.\n"
+                 f"         Colonnes disponibles : {list(df.columns)}\n"
+                 "         Relancer avec --column \"<nom>\".")
+
+    trouvees = {k: v for k, v in mapping.items() if v}
+    print("Colonnes detectees : " + ", ".join(f"{k}='{v}'" for k, v in trouvees.items()))
+    absentes = [k for k, v in mapping.items() if not v]
+    if absentes:
+        print(f"Colonnes absentes (ignorees) : {', '.join(absentes)}")
+
+    def cell(row, champ):
+        col = mapping.get(champ)
+        if not col:
+            return None
+        v = row.get(col)
+        return (str(v).strip() or None) if v is not None else None
+
+    lignes, vides, doublons = {}, 0, 0
+    for row in df.to_dict("records"):
+        p2p_id = clean_id(row.get(mapping["p2p_id"]))
+        if not p2p_id:
+            vides += 1
+            continue
+        if p2p_id in lignes:
+            doublons += 1
+            continue
+        lignes[p2p_id] = {champ: cell(row, champ) for champ in COLS if champ != "p2p_id"}
+
+    if vides:
+        print(f"{vides} ligne(s) ignoree(s) : P2P ID vide.")
+    if doublons:
+        print(f"{doublons} doublon(s) ignore(s).")
+    return lignes
 
 
-# ---------------------------------------------------------------------------
-# Authentification
-# ---------------------------------------------------------------------------
+def traiter(session, base_url, token, p2p_id, data, flags, dry_run):
+    """Adapte process_supplier au format de ligne de rapport, log atomique."""
+    try:
+        ok, detail = process_supplier(session, base_url, token, p2p_id,
+                                      data, flags, dry_run)
+    except Exception as exc:
+        log(f"  {p2p_id} : [ERREUR] exception {exc}")
+        return {"p2p_id": p2p_id, "sim_id": "", "nom": "",
+                "resultat": "erreur", "detail": f"exception: {exc}"}
 
-def get_token():
-    url = f"{BASE_URL}/oauth2/token"
-    resp = requests.post(url, data={
-        "client_id":     CLIENT_ID,
-        "client_secret": CLIENT_SECRET,
-        "grant_type":    "client_credentials",
-        "scope":         SCOPES,
-    }, verify=False)
-    if resp.status_code != 200:
-        print(f"[ERREUR] Impossible d'obtenir le token : HTTP {resp.status_code}")
-        print(resp.text[:400])
-        sys.exit(1)
-    token = resp.json().get("access_token")
-    print("Token OAuth2 obtenu.\n")
-    return token
+    msg = [f"  {p2p_id} | {detail.get('sim_name', '')}"]
+    msg += [f"    {l}" for l in detail.get("log", [])]
+    for e in detail.get("errors", []):
+        msg.append(f"    [ERREUR] {e}")
+    if "error" in detail:
+        msg.append(f"    [ERREUR] {detail['error']}")
+    log("\n".join(msg))
 
+    return {"p2p_id":   p2p_id,
+            "sim_id":   detail.get("sim_id", ""),
+            "nom":      detail.get("sim_name", ""),
+            "resultat": "ok" if ok else "erreur",
+            "detail":   (" / ".join(detail.get("log", [])) if ok
+                         else detail.get("error") or "; ".join(detail.get("errors", [])))}
 
-def _headers(token):
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept":        "application/json",
-        "Content-Type":  "application/json",
-    }
-
-
-
-# ---------------------------------------------------------------------------
-# Appels API
-# ---------------------------------------------------------------------------
-
-def get_sim_id_from_p2p(token, p2p_id):
-    """Retourne le SIM ID correspondant au P2P supplier ID, ou None si introuvable."""
-    url = f"{BASE_URL}/api/supplier_information"
-    resp = requests.get(url,
-        params={"supplier_id": p2p_id, "fields": '["id","supplier_id","status","name"]'},
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        verify=False)
-    if resp.status_code != 200:
-        print(f"    [ERREUR] Lookup SIM pour P2P {p2p_id} : HTTP {resp.status_code}")
-        return None
-    results = resp.json()
-    if not isinstance(results, list) or not results:
-        print(f"    [ERREUR] Aucun SIM trouve pour P2P {p2p_id}")
-        return None
-    if len(results) > 1:
-        # Plusieurs SIM : prendre le plus récent (id le plus grand)
-        results.sort(key=lambda x: x.get("id", 0), reverse=True)
-        print(f"    [AVERTISSEMENT] {len(results)} SIM trouves pour P2P {p2p_id} -> utilisation du plus recent id={results[0]['id']}")
-    sim = results[0]
-    print(f"    SIM trouve : id={sim['id']}, name={sim.get('name')}, status={sim.get('status')}")
-    return sim["id"]
-
-
-def get_sim(token, sim_id):
-    url = f"{BASE_URL}/api/supplier_information/{sim_id}"
-    resp = requests.get(
-        url,
-        params={"fields": SIM_FIELDS},
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        verify=False,
-    )
-    return resp
-
-
-def update_address(token, sim_id, address_id, street, city, postal_code,
-                   country_code, dry_run):
-    url = f"{BASE_URL}/api/supplier_information/{sim_id}"
-    payload = {
-        "supplier-information-addresses": [{
-            "id":               address_id,
-            "street-address":   street,
-            "street-address2":  "",
-            "city":             city,
-            "postal-code":      postal_code,
-            "country":          {"code": country_code},
-        }],
-    }
-    if dry_run:
-        print(f"    [DRY RUN] PUT {url}")
-        print(f"             street={street} | city={city} | CP={postal_code} | country={country_code}")
-        return True
-    resp = requests.put(url, data=json.dumps(payload),
-                        headers=_headers(token), verify=False)
-    if resp.status_code in (200, 201):
-        print(f"    Adresse mise à jour (HTTP {resp.status_code})")
-        return True
-    err = resp.text.lower()
-    if "owner" in err or "ls-internal-contact" in err or "ls_internal_contact" in err:
-        print(f"    Erreur supplier owner -> vidage du champ et nouvelle tentative...")
-        payload["custom-fields"] = {"ls-internal-contact": ""}
-        resp2 = requests.put(url, data=json.dumps(payload),
-                             headers=_headers(token), verify=False)
-        if resp2.status_code in (200, 201):
-            print(f"    Adresse mise à jour après vidage owner (HTTP {resp2.status_code})")
-            return True
-        print(f"    [ERREUR] Mise à jour adresse (2ème tentative) : HTTP {resp2.status_code}")
-        print(f"             {resp2.text[:400]}")
-        return False
-    print(f"    [ERREUR] Mise à jour adresse : HTTP {resp.status_code}")
-    print(f"             {resp.text[:400]}")
-    return False
-
-
-def deactivate_tax_reg(token, tr_id, number, dry_run):
-    url = f"{BASE_URL}/api/supplier_information_tax_registrations/{tr_id}"
-    payload = {"id": tr_id, "active": False}
-    if dry_run:
-        print(f"    [DRY RUN] PUT {url}  -> active=false  (number={number})")
-        return True
-    resp = requests.put(url, data=json.dumps(payload),
-                        headers=_headers(token), verify=False)
-    if resp.status_code in (200, 201):
-        print(f"    Tax reg {tr_id} (number={number}) désactivée (HTTP {resp.status_code})")
-        return True
-    print(f"    [ERREUR] Désactivation tax reg {tr_id} : HTTP {resp.status_code}")
-    print(f"             {resp.text[:300]}")
-    return False
-
-
-def create_tax_reg(token, sim_id, address_id, number, country_code, local, dry_run):
-    url = f"{BASE_URL}/api/supplier_information_tax_registrations"
-    payload = {
-        "number":                            number,
-        "supplier-information-address-id":   address_id,
-        "supplier-information-id":           sim_id,
-        "active":                            True,
-        "local":                             local,
-        "country":                           {"code": country_code},
-    }
-    if dry_run:
-        print(f"    [DRY RUN] POST {url}")
-        print(f"             number={number} | local={local} | country={country_code}")
-        return True
-    resp = requests.post(url, data=json.dumps(payload),
-                         headers=_headers(token), verify=False)
-    if resp.status_code in (200, 201):
-        new_id = resp.json().get("id", "?")
-        print(f"    Tax reg créée  number={number} local={local} (HTTP {resp.status_code}, id={new_id})")
-        return True
-    print(f"    [ERREUR] Création tax reg number={number} : HTTP {resp.status_code}")
-    print(f"             {resp.text[:400]}")
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Appels API — P2P
-# ---------------------------------------------------------------------------
-
-def get_p2p_supplier(token, p2p_id):
-    url = f"{BASE_URL}/api/suppliers/{p2p_id}"
-    return requests.get(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-                        verify=False)
-
-
-def deactivate_p2p_tax_reg(token, p2p_id, address_id, tr_id, number, dry_run):
-    url = f"{BASE_URL}/api/suppliers/{p2p_id}"
-    payload = {
-        "supplier-addresses": [{
-            "id": address_id,
-            "tax-registrations": [{"id": tr_id, "active": False}],
-        }]
-    }
-    if dry_run:
-        print(f"    [DRY RUN] PUT {url}  -> active=false  (P2P tax reg id={tr_id}, number={number})")
-        return True
-    resp = requests.put(url, data=json.dumps(payload), headers=_headers(token), verify=False)
-    if resp.status_code in (200, 201):
-        print(f"    P2P tax reg {tr_id} (number={number}) désactivée (HTTP {resp.status_code})")
-        return True
-    print(f"    [ERREUR] P2P désactivation tax reg {tr_id} : HTTP {resp.status_code}")
-    print(f"             {resp.text[:300]}")
-    return False
-
-
-def create_p2p_tax_reg(token, p2p_id, address_id, number, country_code, local, dry_run):
-    url = f"{BASE_URL}/api/suppliers/{p2p_id}"
-    payload = {
-        "supplier-addresses": [{
-            "id": address_id,
-            "tax-registrations": [{
-                "number":  number,
-                "active":  True,
-                "local":   local,
-                "country": {"code": country_code},
-            }],
-        }]
-    }
-    if dry_run:
-        print(f"    [DRY RUN] PUT {url}  (P2P create tax reg number={number}, local={local})")
-        return True
-    resp = requests.put(url, data=json.dumps(payload), headers=_headers(token), verify=False)
-    if resp.status_code in (200, 201):
-        # Retrouver l'id de la tax reg fraichement créée
-        addrs = resp.json().get("supplier-addresses", [])
-        new_id = "?"
-        for a in addrs:
-            if a.get("id") == address_id:
-                matching = [t for t in a.get("tax-registrations", [])
-                            if t.get("number") == number and t.get("active")]
-                if matching:
-                    new_id = matching[-1].get("id", "?")
-        print(f"    P2P tax reg créée  number={number} local={local} (HTTP {resp.status_code}, id={new_id})")
-        return True
-    print(f"    [ERREUR] P2P création tax reg number={number} : HTTP {resp.status_code}")
-    print(f"             {resp.text[:400]}")
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Traitement d'un fournisseur
-# ---------------------------------------------------------------------------
-
-def process_row(token, p2p_id, siren, siret, tva, street, city, postal, country_name, dry_run):
-    sep = "=" * 65
-    print(f"\n{sep}")
-    print(f"P2P ID : {p2p_id}  |  DRY_RUN={dry_run}")
-    print(f"  Adresse  : {street}, {postal} {city}, {country_name}")
-    print(f"  TVA={tva}  SIREN={siren}  SIRET={siret}")
-
-    country_code = COUNTRY_CODES.get(country_name.upper().strip())
-    if not country_code:
-        print(f"  [AVERTISSEMENT] Pays '{country_name}' non trouve -> utilisation de 'FR'")
-        country_code = "FR"
-
-    # ------------------------------------------------------------------
-    # STEP 0 : Résolution SIM ID + récupération SIM & P2P
-    # ------------------------------------------------------------------
-    print("\n  [STEP 0] Recuperation SIM et P2P...")
-    print(f"  Recherche SIM pour P2P {p2p_id}...")
-    sim_id = get_sim_id_from_p2p(token, p2p_id)
-    if not sim_id:
-        return False
-
-    resp_sim = get_sim(token, sim_id)
-    if resp_sim.status_code != 200:
-        print(f"  [ERREUR] GET SIM {sim_id} : HTTP {resp_sim.status_code}")
-        print(f"           {resp_sim.text[:400]}")
-        return False
-    sim_data = resp_sim.json()
-
-    addresses = _val(sim_data, "supplier_information_addresses") or []
-    if not isinstance(addresses, list):
-        addresses = [addresses]
-    if not addresses:
-        print(f"  [ERREUR] Aucune adresse SIM trouvee pour {sim_id}")
-        return False
-    primary_addr = next(
-        (a for a in addresses if str(_val(a, "kind") or "").lower() == "primary"), None
-    )
-    sim_addr    = primary_addr or addresses[0]
-    sim_addr_id = _val(sim_addr, "id")
-    print(f"  SIM adresse : id={sim_addr_id}, kind={_val(sim_addr, 'kind')}")
-
-    tax_regs_raw = _val(sim_addr, "supplier_information_tax_registrations") or []
-    if not isinstance(tax_regs_raw, list):
-        tax_regs_raw = [tax_regs_raw]
-    sim_active_trs = [t for t in tax_regs_raw if _is_active(t)]
-    print(f"  SIM tax regs actives : {len(sim_active_trs)}")
-    for t in sim_active_trs:
-        print(f"    -> id={_val(t,'id')}, number={_val(t,'number')}, local={_val(t,'local')}")
-
-    resp_p2p = get_p2p_supplier(token, p2p_id)
-    if resp_p2p.status_code != 200:
-        print(f"  [ERREUR] GET P2P {p2p_id} : HTTP {resp_p2p.status_code} {resp_p2p.text[:200]}")
-        return False
-    p2p_addrs = resp_p2p.json().get("supplier-addresses", [])
-    if not p2p_addrs:
-        print(f"  [ERREUR] Aucune adresse P2P trouvee pour {p2p_id}")
-        return False
-    p2p_addr    = p2p_addrs[0]
-    p2p_addr_id = p2p_addr.get("id")
-    p2p_active_trs = [t for t in p2p_addr.get("tax-registrations", []) if _is_active(t)]
-    print(f"  P2P adresse : id={p2p_addr_id}")
-    print(f"  P2P tax regs actives : {len(p2p_active_trs)}")
-    for t in p2p_active_trs:
-        print(f"    -> id={t.get('id')}, number={t.get('number')}, local={t.get('local')}")
-
-    # ------------------------------------------------------------------
-    # STEP 1 : Désactivation tax regs SIM
-    # ------------------------------------------------------------------
-    print(f"\n  [STEP 1] Desactivation {len(sim_active_trs)} tax reg(s) SIM...")
-    if not sim_active_trs:
-        print("    (aucune)")
-    for tr in sim_active_trs:
-        deactivate_tax_reg(token, _val(tr, "id"), _val(tr, "number"), dry_run)
-
-    # ------------------------------------------------------------------
-    # STEP 2 : Désactivation tax regs P2P
-    # ------------------------------------------------------------------
-    print(f"\n  [STEP 2] Desactivation {len(p2p_active_trs)} tax reg(s) P2P...")
-    if not p2p_active_trs:
-        print("    (aucune)")
-    for tr in p2p_active_trs:
-        deactivate_p2p_tax_reg(token, p2p_id, p2p_addr_id, tr.get("id"), tr.get("number"), dry_run)
-
-    # ------------------------------------------------------------------
-    # STEP 3 : Màj adresse SIM + création tax regs SIM
-    # ------------------------------------------------------------------
-    print("\n  [STEP 3] Maj adresse SIM + creation tax regs SIM...")
-    ok = update_address(token, sim_id, sim_addr_id, street, city, postal,
-                        country_code, dry_run)
-    if not ok:
-        print("  [ERREUR] Abandon sur la mise a jour de l'adresse SIM.")
-        return False
-    create_tax_reg(token, sim_id, sim_addr_id, tva,   "FR", False, dry_run)
-    create_tax_reg(token, sim_id, sim_addr_id, siren, "FR", True,  dry_run)
-    create_tax_reg(token, sim_id, sim_addr_id, siret, "FR", True,  dry_run)
-
-    # ------------------------------------------------------------------
-    # STEP 4 : Création tax regs P2P (uniquement celles manquantes)
-    # La sync auto SIM->P2P ne couvre que local=False (TVA).
-    # SIREN et SIRET (local=True) doivent être créés explicitement.
-    # On vérifie ce qui existe déjà (auto-synced) avant de créer.
-    # ------------------------------------------------------------------
-    print("\n  [STEP 4] Creation tax regs P2P (manquantes uniquement)...")
-
-    # Re-fetch P2P pour voir ce que la sync auto a déjà créé
-    resp_p2p_after = get_p2p_supplier(token, p2p_id)
-    if resp_p2p_after.status_code == 200:
-        p2p_addrs_after = resp_p2p_after.json().get("supplier-addresses", [])
-        p2p_addr_after  = p2p_addrs_after[0] if p2p_addrs_after else {}
-        existing_active = {
-            (t.get("number"), t.get("local"))
-            for t in p2p_addr_after.get("tax-registrations", [])
-            if _is_active(t)
-        }
-    else:
-        existing_active = set()
-
-    for number, local in [(tva, False), (siren, True), (siret, True)]:
-        if (number, local) in existing_active:
-            print(f"    Deja present (auto-sync): number={number}, local={local} -> ignore")
-        else:
-            create_p2p_tax_reg(token, p2p_id, p2p_addr_id, number, "FR", local, dry_run)
-
-    print(f"\n  P2P {p2p_id} / SIM {sim_id} : traitement termine {'(simulation)' if dry_run else '(reel)'}.")
-    return True
-
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description="Bulk update Coupa SIM + P2P")
-    parser.add_argument("--file", required=True,
-                        help="Chemin vers le fichier Excel d'entrée (ex: Test_suppliers.xlsx)")
-    parser.add_argument("--dry-run", action="store_true", default=DRY_RUN,
-                        help="Simulation sans écriture (défaut: DRY_RUN constant)")
-    parser.add_argument("--test-first-row", action="store_true", default=TEST_FIRST_ROW,
-                        help="Traiter uniquement la 1ère ligne de données")
+    add_standard_args(parser)
+    parser.add_argument("--no-address",  action="store_true", help="Ne pas toucher a l'adresse.")
+    parser.add_argument("--no-tax-reg",  action="store_true", help="Ne pas toucher aux tax regs.")
+    parser.add_argument("--no-name",     action="store_true", help="Ne pas toucher au nom.")
     args = parser.parse_args()
 
-    dry_run       = args.dry_run
-    test_first_row = args.test_first_row
+    dry_run = not args.execute
+    workers = max(1, args.workers)
+    flags = {"address": not args.no_address, "tax_reg": not args.no_tax_reg,
+             "name": not args.no_name, "display_name": not args.no_name}
 
-    print(f"{'='*65}")
-    print(f"  Bulk Update SIM — {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    print(f"  DRY_RUN={dry_run}  |  TEST_FIRST_ROW={test_first_row}")
-    print(f"  Cible : {BASE_URL}")
-    print(f"{'='*65}\n")
+    cfg = resolve_env(args, SCRIPT_DIR)
+    actives = [k for k, v in flags.items() if v] or ["(aucune)"]
+    print_header("Bulk update SIM + P2P", cfg["env_label"], cfg["base_url"],
+                 dry_run, workers, extra=[f"Mises a jour  : {', '.join(actives)}"])
 
-    input_path = args.file
-    print(f"Lecture de '{input_path}'...")
+    print(f"Lecture de '{cfg['input_file']}'")
+    print(f"  (origine : {cfg['file_origin']})")
+    lignes = read_rows(cfg["input_file"], args.column)
+    if not lignes:
+        sys.exit("[ERREUR] Aucun fournisseur exploitable.")
 
-    try:
-        df = pd.read_excel(input_path)
-    except PermissionError:
-        tmp = os.path.join(tempfile.gettempdir(), "sim_input_tmp.xlsx")
-        shutil.copy2(input_path, tmp)
-        df = pd.read_excel(tmp)
+    ids = list(lignes)
+    if args.limit:
+        ids = ids[:args.limit]
+        print(f"MODE TEST : {len(ids)} premier(s) fournisseur(s).")
+    print(f"{len(ids)} fournisseur(s) a traiter.\n")
 
-    df = df.where(pd.notnull(df), None)
+    token   = get_token(cfg["base_url"], cfg["client_id"], cfg["client_secret"],
+                        scopes=SCOPES_SIM)
+    session = make_session(workers)
 
-    if test_first_row:
-        df = df.iloc[:1]
-        print("MODE TEST activé : 1ère ligne uniquement.\n")
+    results = run_parallel(
+        ids,
+        lambda i: traiter(session, cfg["base_url"], token, i, lignes[i], flags, dry_run),
+        workers=workers)
 
-    print(f"{len(df)} ligne(s) à traiter.")
+    counts = Counter(r["resultat"] for r in results)
+    print_summary({"OK": counts.get("ok", 0), "Erreurs": counts.get("erreur", 0)}, dry_run)
+    write_report(results, SCRIPT_DIR, "bulk_update_sim", dry_run, args.output)
 
-    token = get_token()
-
-    ok_count  = 0
-    err_count = 0
-
-    for _, row in df.iterrows():
-        p2p_id  = _str(row.iloc[1])   # Col B — P2P ID (obligatoire)
-        siren   = _str(row.iloc[5])   # Col F
-        siret   = _str(row.iloc[6])   # Col G
-        tva     = _str(row.iloc[7])   # Col H
-        street  = _str(row.iloc[8])   # Col I
-        city    = _str(row.iloc[9])   # Col J
-        postal  = _str(row.iloc[10])  # Col K
-        country = _str(row.iloc[11])  # Col L
-
-        if not p2p_id or p2p_id.lower() in ("none", "nan", ""):
-            print("Ligne ignoree : P2P ID manquant.")
-            continue
-
-        success = process_row(token, p2p_id, siren, siret, tva,
-                              street, city, postal, country, dry_run)
-        if success:
-            ok_count += 1
-        else:
-            err_count += 1
-
-    print(f"\n{'='*65}")
-    print(f"Terminé.  OK={ok_count}  ERREURS={err_count}")
-    if dry_run:
-        print("Rappel : DRY_RUN=True — aucune modification n'a été effectuée.")
-    print(f"{'='*65}")
+    if counts.get("erreur"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

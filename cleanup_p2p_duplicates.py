@@ -1,156 +1,145 @@
 """
-Nettoyage doublons tax registrations P2P
------------------------------------------
-Coupa sync auto SIM -> P2P à la création de tax reg.
-Le script bulk_update_sim.py avait aussi créé les tax regs P2P manuellement
-=> 6 tax regs actives par fournisseur au lieu de 3.
+Nettoyage des doublons de tax registrations P2P
+================================================
+Coupa synchronise automatiquement SIM -> P2P a la creation d'une tax
+registration. Une ancienne version de bulk_update_sim.py creait EN PLUS les tax
+regs P2P a la main => 6 tax regs actives par fournisseur au lieu de 3.
 
-Ce script détecte les doublons (même number + même local) sur chaque adresse P2P
-et désactive celui avec le plus grand ID (le créé manuellement, le plus récent).
+Ce script detecte les doublons (meme number + meme local) sur l'adresse P2P et
+desactive celui au plus grand id — le cree manuellement, donc le plus recent.
+La tax reg conservee est celle au plus petit id : celle de la sync automatique.
+
+QUAND L'UTILISER
+  bulk_update_sim.py ne cree plus aucune tax reg cote P2P : il ecrit dans le
+  SIM et laisse Coupa propager. Il ne produit donc plus de doublons. Ce script
+  reste utile pour :
+    - remettre a plat les fournisseurs traites par l'ancienne version
+    - controler ponctuellement qu'aucun doublon n'est reapparu
+
+CREDENTIALS : environments.xlsx, garde-fou --env TEST par defaut.
+GARDE-FOU   : sans --execute, DRY RUN — aucune ecriture.
+
+Exemples
+--------
+    python cleanup_p2p_duplicates.py --list-envs
+    python cleanup_p2p_duplicates.py                       TEST, dry run
+    python cleanup_p2p_duplicates.py --env PROD            PROD, dry run
+    python cleanup_p2p_duplicates.py --env PROD --execute  PROD, REEL
 """
 
 import argparse
-import requests
-import pandas as pd
-import json
-import sys
 import os
-import shutil
-import tempfile
-import urllib3
-from datetime import datetime
-from dotenv import load_dotenv
-
-load_dotenv()
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import sys
+from collections import Counter
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(SCRIPT_DIR))
 
-BASE_URL      = os.environ.get("COUPA_BASE_URL", "")
-CLIENT_ID     = os.environ.get("COUPA_CLIENT_ID", "")
-CLIENT_SECRET = os.environ.get("COUPA_CLIENT_SECRET", "")
-DRY_RUN = False  # Passer à False pour appliquer
-
-
-def get_token():
-    resp = requests.post(f"{BASE_URL}/oauth2/token", data={
-        "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
-        "grant_type": "client_credentials",
-        "scope": "core.supplier.read core.supplier.write core.common.read core.common.write",
-    }, verify=False)
-    if resp.status_code != 200:
-        print(f"[ERREUR] Token: {resp.status_code} {resp.text[:200]}")
-        sys.exit(1)
-    print("Token obtenu.\n")
-    return resp.json()["access_token"]
+from coupa_common import (                                        # noqa: E402
+    SCOPES_SUPPLIER, add_standard_args, get_token, log, make_session,
+    print_header, print_summary, read_ids, resolve_env, run_parallel,
+    write_report,
+)
+from sim_p2p_core import (                                        # noqa: E402
+    deactivate_p2p_tax_reg, find_p2p_duplicates, get_p2p,
+)
 
 
-def deactivate_p2p_tax_reg(token, p2p_id, address_id, tr_id, number, dry_run):
-    url = f"{BASE_URL}/api/suppliers/{p2p_id}"
-    payload = {"supplier-addresses": [{"id": address_id,
-               "tax-registrations": [{"id": tr_id, "active": False}]}]}
-    if dry_run:
-        print(f"    [DRY RUN] desactivation P2P tax reg id={tr_id} number={number}")
-        return True
-    resp = requests.put(url, data=json.dumps(payload),
-                        headers={"Authorization": f"Bearer {token}",
-                                 "Accept": "application/json",
-                                 "Content-Type": "application/json"}, verify=False)
-    if resp.status_code in (200, 201):
-        print(f"    Desactive id={tr_id} number={number} (HTTP {resp.status_code})")
-        return True
-    print(f"    [ERREUR] id={tr_id}: HTTP {resp.status_code} {resp.text[:200]}")
-    return False
+def process_supplier(session, base_url, token, p2p_id, dry_run):
+    """Cherche et desactive les doublons d'un fournisseur. Une ligne de rapport."""
+    try:
+        r = get_p2p(session, base_url, token, p2p_id)
+    except Exception as exc:
+        log(f"  [ERREUR] GET P2P {p2p_id} : exception {exc}")
+        return {"p2p_id": p2p_id, "doublons": 0, "desactives": 0,
+                "resultat": "erreur", "detail": f"exception: {exc}"}
 
+    if r.status_code != 200:
+        log(f"  [ERREUR] GET P2P {p2p_id} : HTTP {r.status_code}")
+        return {"p2p_id": p2p_id, "doublons": 0, "desactives": 0,
+                "resultat": "erreur", "detail": f"HTTP {r.status_code}"}
 
-def process_p2p(token, p2p_id, dry_run):
-    resp = requests.get(f"{BASE_URL}/api/suppliers/{p2p_id}",
-                        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-                        verify=False)
-    if resp.status_code != 200:
-        print(f"  [ERREUR] GET P2P {p2p_id}: {resp.status_code}")
-        return 0
+    address_id, doublons = find_p2p_duplicates(r.json())
+    if address_id is None:
+        log(f"  {p2p_id} : aucune adresse P2P")
+        return {"p2p_id": p2p_id, "doublons": 0, "desactives": 0,
+                "resultat": "sans_adresse", "detail": "aucune adresse P2P"}
 
-    addrs = resp.json().get("supplier-addresses", [])
-    if not addrs:
-        print(f"  Aucune adresse P2P pour {p2p_id}")
-        return 0
+    if not doublons:
+        log(f"  {p2p_id} : aucun doublon")
+        return {"p2p_id": p2p_id, "doublons": 0, "desactives": 0,
+                "resultat": "rien_a_faire", "detail": "aucun doublon"}
 
-    addr = addrs[0]
-    address_id = addr["id"]
-    active_trs = [t for t in addr.get("tax-registrations", [])
-                  if t.get("active") is True or str(t.get("active","")).lower() == "true"]
-
-    print(f"  P2P {p2p_id} | adresse id={address_id} | {len(active_trs)} tax reg(s) active(s)")
-
-    # Grouper par (number, local) pour trouver les doublons
-    groups = {}
-    for t in active_trs:
-        key = (t.get("number"), t.get("local"))
-        groups.setdefault(key, []).append(t)
-
-    deactivated = 0
-    for (number, local), entries in groups.items():
-        if len(entries) < 2:
-            continue
-        # Garder le plus petit ID (sync auto SIM), désactiver les suivants
-        entries_sorted = sorted(entries, key=lambda x: x.get("id", 0))
-        kept = entries_sorted[0]
-        duplicates = entries_sorted[1:]
-        print(f"    Doublon detecte: number={number}, local={local}")
-        print(f"      Conserve  : id={kept.get('id')}")
-        for dup in duplicates:
-            print(f"      Desactive : id={dup.get('id')}")
-            ok = deactivate_p2p_tax_reg(token, p2p_id, address_id,
-                                        dup.get("id"), number, dry_run)
+    msg = [f"  {p2p_id} | adresse {address_id}"]
+    n_dup = n_ok = 0
+    echecs = []
+    for number, local, gardee, dups in doublons:
+        msg.append(f"    Doublon number={number} local={local} "
+                   f"-> conserve id={gardee.get('id')}")
+        for d in dups:
+            n_dup += 1
+            if dry_run:
+                msg.append(f"      [DRY RUN] desactivation id={d.get('id')}")
+                n_ok += 1
+                continue
+            ok = deactivate_p2p_tax_reg(session, base_url, token, p2p_id,
+                                        address_id, d.get("id"), dry_run)
+            msg.append(f"      {'Desactive' if ok else '[ERREUR] echec'} id={d.get('id')}")
             if ok:
-                deactivated += 1
+                n_ok += 1
+            else:
+                echecs.append(str(d.get("id")))
+    log("\n".join(msg))
 
-    if deactivated == 0:
-        print(f"    Aucun doublon trouve.")
-    return deactivated
+    return {"p2p_id": p2p_id, "doublons": n_dup, "desactives": n_ok,
+            "resultat": "erreur" if echecs else "nettoye",
+            "detail": (f"echec sur id {', '.join(echecs)}" if echecs
+                       else f"{n_ok} doublon(s) desactive(s)")}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Nettoyage doublons tax registrations P2P")
-    parser.add_argument("--file", required=True,
-                        help="Chemin vers le fichier Excel d'entrée (ex: Test_suppliers.xlsx)")
-    parser.add_argument("--dry-run", action="store_true", default=DRY_RUN,
-                        help="Simulation sans écriture (défaut: DRY_RUN constant)")
+    parser = argparse.ArgumentParser(
+        description="Nettoyage des doublons de tax registrations P2P")
+    add_standard_args(parser)
     args = parser.parse_args()
 
-    dry_run = args.dry_run
+    dry_run = not args.execute
+    workers = max(1, args.workers)
 
-    print(f"{'='*60}")
-    print(f"  Cleanup doublons P2P -- {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    print(f"  DRY_RUN={dry_run}  |  Cible : {BASE_URL}")
-    print(f"{'='*60}\n")
+    cfg = resolve_env(args, SCRIPT_DIR)
+    print_header("Cleanup doublons tax regs P2P", cfg["env_label"],
+                 cfg["base_url"], dry_run, workers)
 
-    input_path = args.file
-    try:
-        df = pd.read_excel(input_path)
-    except PermissionError:
-        tmp = os.path.join(tempfile.gettempdir(), "sim_input_tmp.xlsx")
-        shutil.copy2(input_path, tmp)
-        df = pd.read_excel(tmp)
+    print(f"Lecture de '{cfg['input_file']}'")
+    print(f"  (origine : {cfg['file_origin']})")
+    ids = read_ids(cfg["input_file"], args.column)
+    if not ids:
+        sys.exit("[ERREUR] Aucun P2P ID exploitable.")
+    if args.limit:
+        ids = ids[:args.limit]
+        print(f"MODE TEST : {len(ids)} premier(s) fournisseur(s).")
+    print(f"{len(ids)} fournisseur(s) a traiter.\n")
 
-    df = df.where(pd.notnull(df), None)
-    token = get_token()
+    token   = get_token(cfg["base_url"], cfg["client_id"], cfg["client_secret"],
+                        scopes=SCOPES_SUPPLIER)
+    session = make_session(workers)
 
-    total_deactivated = 0
-    for _, row in df.iterrows():
-        p2p_id = str(row.iloc[1]).strip()
-        if not p2p_id or p2p_id.lower() in ("none", "nan", ""):
-            continue
-        n = process_p2p(token, p2p_id, dry_run)
-        total_deactivated += n
+    results = run_parallel(
+        ids,
+        lambda i: process_supplier(session, cfg["base_url"], token, i, dry_run),
+        workers=workers)
 
-    print(f"\n{'='*60}")
-    print(f"Total desactivations : {total_deactivated}")
-    if dry_run:
-        print("Rappel : DRY_RUN=True -- rien n'a ete modifie.")
-    print(f"{'='*60}")
+    counts = Counter(r["resultat"] for r in results)
+    total_dup = sum(r["desactives"] for r in results)
+    print_summary({"Nettoyes": counts.get("nettoye", 0),
+                   "Sans doublon": counts.get("rien_a_faire", 0),
+                   "Sans adresse": counts.get("sans_adresse", 0),
+                   "Erreurs": counts.get("erreur", 0),
+                   "Tax regs desactivees": total_dup}, dry_run)
+    write_report(results, SCRIPT_DIR, "cleanup_p2p_duplicates", dry_run, args.output)
+
+    if counts.get("erreur"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

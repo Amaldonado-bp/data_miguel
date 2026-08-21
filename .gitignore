@@ -1,5 +1,6 @@
 # Credentials — ne jamais committer
 .env
+environments.xlsx
 
 # Données clients et collections API
 *.xlsx
@@ -15,3 +16,6 @@ __pycache__/
 
 # Streamlit cache
 .streamlit/secrets.toml
+
+# Rapports d'execution
+results_*.csv

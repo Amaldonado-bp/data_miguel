@@ -209,48 +209,26 @@ if _nav_qp and _nav_qp in _NAV_MAP:
     st.query_params.clear()
 
 
+
+# ─────────────────────────────────────────────────────────────
+# SOCLE METIER
+# La logique SIM/P2P vit dans sim_p2p_core.py, partagee avec
+# bulk_update_sim.py et cleanup_p2p_duplicates.py. app.py ne porte plus que
+# l'interface : aucun appel API n'est reimplemente ici.
+#
+# On importe UNIQUEMENT depuis sim_p2p_core, jamais depuis coupa_common du
+# dossier parent : ce fichier est deploye sur Render depuis un depot dont la
+# racine est ce dossier, le parent n'y existe pas.
+# ─────────────────────────────────────────────────────────────
+from sim_p2p_core import SCOPES_SIM, make_session, process_supplier   # noqa: E402
 # ─────────────────────────────────────────────────────────────
 # CONSTANTS
 # ─────────────────────────────────────────────────────────────
-COUNTRY_CODES = {
-    "FRANCE": "FR", "ALLEMAGNE": "DE", "GERMANY": "DE",
-    "ESPAGNE": "ES", "SPAIN": "ES", "ITALIE": "IT", "ITALY": "IT",
-    "ROYAUME-UNI": "GB", "UK": "GB", "BELGIQUE": "BE", "BELGIUM": "BE",
-    "SUISSE": "CH", "SWITZERLAND": "CH", "PAYS-BAS": "NL",
-    "NETHERLANDS": "NL", "PORTUGAL": "PT", "AUTRICHE": "AT",
-    "AUSTRIA": "AT", "POLOGNE": "PL", "POLAND": "PL",
-    "USA": "US", "ETATS-UNIS": "US", "UNITED STATES": "US",
-}
-SCOPES = " ".join([
-    "core.supplier_information_sites.read",
-    "core.supplier_information_sites.write",
-    "core.supplier_information_tax_registrations.delete",
-    "core.supplier_information_tax_registrations.read",
-    "core.supplier_information_tax_registrations.write",
-    "core.supplier.read", "core.supplier.write",
-    "core.common.read", "core.common.write",
-])
 NONE_OPTION      = "- not mapped -"
 
 # ─────────────────────────────────────────────────────────────
 # API HELPERS
 # ─────────────────────────────────────────────────────────────
-def _h(token, ct=True):
-    h = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    if ct: h["Content-Type"] = "application/json"
-    return h
-
-def _is_active(t):
-    if not isinstance(t, dict): return False
-    raw = t.get("active")
-    return raw is True or str(raw).lower() == "true"
-
-def _val(d, *keys):
-    for key in keys:
-        for k in (key, key.replace("_", "-")):
-            if k in d: return d[k]
-    return None
-
 def _sv(row, col):
     if not col or col not in row.index: return None
     v = row[col]
@@ -261,7 +239,7 @@ def api_get_token(base_url, client_id, secret):
     try:
         r = requests.post(f"{base_url}/oauth2/token", data={
             "client_id": client_id, "client_secret": secret,
-            "grant_type": "client_credentials", "scope": SCOPES,
+            "grant_type": "client_credentials", "scope": SCOPES_SIM,
         }, verify=False, timeout=15)
         if r.status_code == 200: return r.json().get("access_token"), None
         return None, f"HTTP {r.status_code}: {r.text[:200]}"
@@ -307,99 +285,6 @@ if st.query_params.get("api_connect") == "1":
     st.query_params.clear()
     st.query_params["api_state"] = "1"
 
-SIM_FIELDS = (
-    '["id","status","name","display_name",{"custom_fields":["ls_internal_contact"]},'
-    '{"supplier_information_addresses":["id","kind","street_address","street_address2",'
-    '"city","postal_code",{"country":["id","code","name"]},'
-    '{"supplier_information_tax_registrations":["id","number","active","local"]}]}]'
-)
-
-def api_get_sim_id(base_url, token, p2p_id):
-    r = requests.get(f"{base_url}/api/supplier_information",
-        params={"supplier_id": int(p2p_id), "fields": '["id","name","status"]'},
-        headers=_h(token, False), verify=False, timeout=15)
-    if r.status_code != 200: return None, None, f"HTTP {r.status_code}"
-    data = r.json()
-    if not data: return None, None, "No SIM record found"
-    return data[0]["id"], data[0].get("name", ""), None
-
-def api_get_sim(base_url, token, sim_id):
-    return requests.get(f"{base_url}/api/supplier_information/{sim_id}",
-        params={"fields": SIM_FIELDS}, headers=_h(token, False), verify=False, timeout=15)
-
-def api_update_sim(base_url, token, sim_id, addr_id,
-                   name, dname, street, city, postal, cc, dry_run):
-    if dry_run: return True, "Simulation"
-    payload = {}
-    if name:  payload["name"]         = name
-    if dname: payload["display-name"] = dname
-    if any([street, city, postal, cc]):
-        a = {"id": addr_id, "street-address2": ""}
-        if street: a["street-address"] = street
-        if city:   a["city"]           = city
-        if postal: a["postal-code"]    = postal
-        if cc:     a["country"]        = {"code": cc}
-        payload["supplier-information-addresses"] = [a]
-    r = requests.put(f"{base_url}/api/supplier_information/{sim_id}",
-        data=json.dumps(payload), headers=_h(token), verify=False, timeout=15)
-    if r.status_code in (200, 201): return True, f"HTTP {r.status_code}"
-    err = r.text.lower()
-    if "owner" in err or "ls-internal-contact" in err or "ls_internal_contact" in err:
-        payload["custom-fields"] = {"ls-internal-contact": ""}
-        r2 = requests.put(f"{base_url}/api/supplier_information/{sim_id}",
-            data=json.dumps(payload), headers=_h(token), verify=False, timeout=15)
-        if r2.status_code in (200, 201): return True, f"HTTP {r2.status_code} (owner cleared)"
-        return False, f"HTTP {r2.status_code}: {r2.text[:250]}"
-    return False, f"HTTP {r.status_code}: {r.text[:250]}"
-
-def api_deact_sim_tr(base_url, token, tr_id, dry_run):
-    if dry_run: return True
-    r = requests.put(f"{base_url}/api/supplier_information_tax_registrations/{tr_id}",
-        data=json.dumps({"id": tr_id, "active": False}),
-        headers=_h(token), verify=False, timeout=10)
-    return r.status_code in (200, 201)
-
-def api_create_sim_tr(base_url, token, sim_id, addr_id, number, local, dry_run):
-    if dry_run: return True, "Simulation"
-    r = requests.post(f"{base_url}/api/supplier_information_tax_registrations",
-        data=json.dumps({"number": number, "supplier-information-address-id": addr_id,
-            "supplier-information-id": sim_id, "active": True,
-            "local": local, "country": {"code": "FR"}}),
-        headers=_h(token), verify=False, timeout=10)
-    if r.status_code in (200, 201): return True, r.json().get("id", "?")
-    return False, r.text[:200]
-
-def api_get_p2p(base_url, token, p2p_id):
-    return requests.get(f"{base_url}/api/suppliers/{p2p_id}",
-        headers=_h(token, False), verify=False, timeout=15)
-
-def api_deact_p2p_tr(base_url, token, p2p_id, addr_id, tr_id, dry_run):
-    if dry_run: return True
-    r = requests.put(f"{base_url}/api/suppliers/{p2p_id}",
-        data=json.dumps({"supplier-addresses": [{"id": addr_id,
-            "tax-registrations": [{"id": tr_id, "active": False}]}]}),
-        headers=_h(token), verify=False, timeout=10)
-    return r.status_code in (200, 201)
-
-def api_create_p2p_tr(base_url, token, p2p_id, addr_id, number, local, dry_run):
-    if dry_run: return True
-    r = requests.put(f"{base_url}/api/suppliers/{p2p_id}",
-        data=json.dumps({"supplier-addresses": [{"id": addr_id,
-            "tax-registrations": [{"number": number, "active": True,
-                "local": local, "country": {"code": "FR"}}]}]}),
-        headers=_h(token), verify=False, timeout=10)
-    return r.status_code in (200, 201)
-
-def api_deactivate_p2p(base_url, token, p2p_id, dry_run):
-    if dry_run: return True, "Simulation"
-    r = requests.put(f"{base_url}/api/suppliers/{p2p_id}",
-        data=json.dumps({"status": "inactive"}),
-        headers=_h(token), verify=False, timeout=15)
-    if r.status_code in (200, 201): return True, f"HTTP {r.status_code}"
-    return False, f"HTTP {r.status_code}: {r.text[:250]}"
-
-# ─────────────────────────────────────────────────────────────
-# COLUMN AUTO-DETECTION
 # ─────────────────────────────────────────────────────────────
 _PAT = {
     "p2p_id":       [r'p2p.*id', r'coupa.*p2p', r'id.*p2p', r'p2p\b', r'coupa.*id', r'supplier.*id'],
@@ -408,109 +293,48 @@ _PAT = {
     "street":       [r'adresse.{0,5}(n|rue|1)', r'^rue$', r'^street', r'adresse\b'],
     "city":         [r'^ville$', r'^city$'],
     "postal":       [r'code.{0,5}postal', r'postal.{0,5}code', r'\bcp\b', r'zip'],
-    "country":      [r'^pays$', r'^country$'],
+    "address_country": [r'address.*country', r'pays.*adresse', r'adresse.*pays',
+                        r'^pays$', r'^country$'],
+    "tax_country":     [r'tax.*country', r'pays.*(tva|fiscal|taxe)',
+                        r'(tva|fiscal|taxe).*pays'],
     "tva":          [r'\btva\b', r'\bvat\b'],
     "siren":        [r'\bsiren\b'],
     "siret":        [r'\bsiret\b'],
     "active":       [r'\bactive\b', r'\bactif\b', r'\bactiv\b'],
 }
 
-_INACTIVE_VALUES = {"no", "non", "false", "0"}
 
 def auto_map(df):
-    result = {}
+    """{champ: colonne}. Attribution EXCLUSIVE : une colonne deja prise par un
+    champ ne peut plus etre revendiquee par un autre. Sans cela une colonne
+    "PAYS TVA" serait a la fois le pays des tax regs et le numero de TVA."""
+    result, pris = {}, set()
     for field, pats in _PAT.items():
         found = None
         for pat in pats:
             for col in df.columns:
-                if re.search(pat, str(col).lower()):
+                if col not in pris and re.search(pat, str(col).lower()):
                     found = col; break
             if found: break
+        if found: pris.add(found)
         result[field] = found
     return result
 
 # ─────────────────────────────────────────────────────────────
 # CORE PROCESSING
 # ─────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────
+# CORE PROCESSING
+# Adaptateur : traduit (mapping, row) de l'UI en dict pour sim_p2p_core.
+# ─────────────────────────────────────────────────────────────
+_SESSION = make_session()
+
 def process_one(base_url, token, p2p_id, mapping, row, flags, dry_run):
-    log, errors = [], []
-    sim_id, sim_name, err = api_get_sim_id(base_url, token, p2p_id)
-    if err: return False, {"error": f"SIM lookup: {err}"}
-    log.append(f"SIM {sim_id} - {sim_name}")
-    r = api_get_sim(base_url, token, sim_id)
-    if r.status_code != 200: return False, {"error": f"GET SIM: HTTP {r.status_code}"}
-    sim = r.json()
-    addrs = _val(sim, "supplier_information_addresses") or []
-    if not isinstance(addrs, list): addrs = [addrs]
-    primary = next((a for a in addrs if str(_val(a, "kind") or "").lower() == "primary"), None)
-    sim_addr = primary or (addrs[0] if addrs else None)
-    if not sim_addr: return False, {"error": "No SIM address"}
-    sim_addr_id = _val(sim_addr, "id")
-    trs_raw = _val(sim_addr, "supplier_information_tax_registrations") or []
-    if not isinstance(trs_raw, list): trs_raw = [trs_raw]
-    sim_active = [t for t in trs_raw if _is_active(t)]
-    r2 = api_get_p2p(base_url, token, p2p_id)
-    if r2.status_code != 200: return False, {"error": f"GET P2P: HTTP {r2.status_code}"}
-    p2p_addrs   = r2.json().get("supplier-addresses", [])
-    p2p_addr    = p2p_addrs[0] if p2p_addrs else None
-    p2p_addr_id = p2p_addr.get("id") if p2p_addr else None
-    p2p_active  = [t for t in (p2p_addr.get("tax-registrations", []) if p2p_addr else []) if _is_active(t)]
-    active_raw = _sv(row, mapping.get("active"))
-    should_deactivate = bool(active_raw and active_raw.strip().lower() in _INACTIVE_VALUES)
-    tva   = _sv(row, mapping.get("tva"))
-    siren = _sv(row, mapping.get("siren"))
-    siret = _sv(row, mapping.get("siret"))
-    str_  = _sv(row, mapping.get("street"))
-    city  = _sv(row, mapping.get("city"))
-    post  = _sv(row, mapping.get("postal"))
-    raw_c = _sv(row, mapping.get("country"))
-    cc    = COUNTRY_CODES.get(raw_c.upper(), "FR") if raw_c else None
-    name  = _sv(row, mapping.get("name"))         if flags.get("name")         else None
-    dname = _sv(row, mapping.get("display_name")) if flags.get("display_name") else None
-    if flags.get("tax_reg") and sim_active:
-        n = sum(api_deact_sim_tr(base_url, token, _val(t, "id"), dry_run) for t in sim_active)
-        log.append(f"SIM: {n}/{len(sim_active)} tax registrations deactivated")
-    if flags.get("tax_reg") and p2p_active and p2p_addr_id:
-        n = sum(api_deact_p2p_tr(base_url, token, p2p_id, p2p_addr_id, t.get("id"), dry_run) for t in p2p_active)
-        log.append(f"P2P: {n}/{len(p2p_active)} tax registrations deactivated")
-    do_addr = flags.get("address") and any([str_, city, post, cc])
-    if do_addr or name or dname:
-        ok, msg = api_update_sim(base_url, token, sim_id, sim_addr_id,
-                                 name, dname,
-                                 str_ if do_addr else None, city if do_addr else None,
-                                 post if do_addr else None, cc   if do_addr else None,
-                                 dry_run)
-        if not ok: return False, {"error": f"SIM update: {msg}"}
-        log.append("SIM updated: " + ", ".join(filter(None, [
-            "address" if do_addr else None,
-            "name"    if name    else None,
-            "display name" if dname else None])))
-    if flags.get("tax_reg"):
-        for num, local, label in [(tva, False, "VAT"), (siren, True, "SIREN"), (siret, True, "SIRET")]:
-            if num:
-                ok, info = api_create_sim_tr(base_url, token, sim_id, sim_addr_id, num, local, dry_run)
-                log.append(f"SIM {label}: {'created' if ok else 'failed'} ({num})")
-                if not ok: errors.append(f"SIM {label}: {info}")
-    if flags.get("tax_reg") and p2p_addr_id:
-        r3 = api_get_p2p(base_url, token, p2p_id)
-        existing = set()
-        if r3.status_code == 200:
-            for a in r3.json().get("supplier-addresses", []):
-                for t in a.get("tax-registrations", []):
-                    if _is_active(t): existing.add((t.get("number"), t.get("local")))
-        for num, local, label in [(tva, False, "VAT"), (siren, True, "SIREN"), (siret, True, "SIRET")]:
-            if not num: continue
-            if (num, local) in existing:
-                log.append(f"P2P {label}: auto-synced")
-            else:
-                ok = api_create_p2p_tr(base_url, token, p2p_id, p2p_addr_id, num, local, dry_run)
-                log.append(f"P2P {label}: {'created' if ok else 'failed'} ({num})")
-                if not ok: errors.append(f"P2P {label}")
-    if should_deactivate:
-        ok, msg = api_deactivate_p2p(base_url, token, p2p_id, dry_run)
-        log.append(f"P2P: {'deactivated' if ok else 'deactivation failed'} (active={active_raw})")
-        if not ok: errors.append(f"P2P deactivation: {msg}")
-    return len(errors) == 0, {"sim_id": sim_id, "sim_name": sim_name, "log": log, "errors": errors}
+    data = {champ: _sv(row, mapping.get(champ)) for champ in
+            ("tva", "siren", "siret", "street", "city", "postal",
+             "address_country", "tax_country", "name", "display_name")}
+    data["active_raw"] = _sv(row, mapping.get("active"))
+    return process_supplier(_SESSION, base_url, token, p2p_id, data, flags, dry_run)
 
 
 # Page from session state (sidebar removed, nav custom handles navigation)
@@ -830,21 +654,23 @@ with tab1:
             c_street  = _sel("Street - Line 1", "street")
             c_city    = _sel("City", "city")
             c_postal  = _sel("Postal code", "postal")
-            c_country = _sel("Country", "country")
+            c_addr_country = _sel("Country", "address_country")
 
         with c3:
             st.markdown("**Tax registrations**")
             c_tva   = _sel("VAT number", "tva")
             c_siren = _sel("SIREN", "siren")
             c_siret = _sel("SIRET", "siret")
+            c_tax_country = _sel("Tax country", "tax_country")
+            st.caption("Country of the tax registrations. Defaults to FR if unmapped.")
 
         def _m(c): return None if c == NONE_OPTION else c
         st.session_state.col_mapping = {
             "p2p_id": _m(c_p2p), "active": _m(c_statut),
             "name": _m(c_name), "display_name": _m(c_dname),
             "street": _m(c_street), "city": _m(c_city), "postal": _m(c_postal),
-            "country": _m(c_country), "tva": _m(c_tva),
-            "siren": _m(c_siren), "siret": _m(c_siret),
+            "address_country": _m(c_addr_country), "tax_country": _m(c_tax_country),
+            "tva": _m(c_tva), "siren": _m(c_siren), "siret": _m(c_siret),
         }
 
         if _m(c_p2p):
@@ -862,7 +688,7 @@ with tab2:
 
     c1, c2 = st.columns(2)
     with c1:
-        upd_addr = st.checkbox("Address  (street, city, postal code, country)", value=True)
+        upd_addr = st.checkbox("Address  (street, city, postal code, address country)", value=True)
         upd_tax  = st.checkbox("Tax registrations  (VAT / SIREN / SIRET)", value=True)
     with c2:
         upd_name  = st.checkbox("Name", value=False)
