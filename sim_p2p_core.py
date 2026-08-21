@@ -15,11 +15,15 @@ Deux referentiels distincts :
   SIM  /api/supplier_information   fiche declarative d'onboarding
   P2P  /api/suppliers              fournisseur transactionnel (commandes, factures)
 
-Coupa SYNCHRONISE automatiquement SIM -> P2P a la creation d'une tax
-registration. Ce module ne cree donc AUCUNE tax reg cote P2P : il ecrit dans le
-SIM et laisse Coupa propager. Creer la meme tax reg des deux cotes produirait
-des doublons -- c'est exactement ce que cleanup_p2p_duplicates.py repare sur
-les fournisseurs traites par les anciennes versions du script.
+Coupa synchronise SIM -> P2P a la creation d'une tax registration, mais
+PARTIELLEMENT : seules les tax regs `local=false` (la TVA) sont propagees.
+SIREN et SIRET (`local=true`) restent cote SIM et doivent etre crees
+explicitement dans le P2P.
+
+D'ou la regle appliquee par create_missing_p2p_tax_regs() : on RELIT toujours
+le P2P avant d'y creer quoi que ce soit. Creer sans relire double la TVA --
+c'est exactement ce que cleanup_p2p_duplicates.py repare sur les fournisseurs
+traites par les anciennes versions du script.
 
 AUTONOMIE VOLONTAIRE
 --------------------
@@ -49,6 +53,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 TIMEOUT         = 30
 MAX_RETRIES     = 4    # tentatives supplementaires sur 429 / 5xx
 DEFAULT_WORKERS = 8    # taille par defaut du pool de connexions HTTP
+SYNC_RECHECK_DELAY = 2 # s -- relecture P2P avant de conclure qu'une TVA manque
 
 # ---------------------------------------------------------------------------
 # Infrastructure HTTP — copie de coupa_common.py (voir AUTONOMIE VOLONTAIRE)
@@ -349,6 +354,58 @@ def active_tax_reg_keys(p2p_json):
 
 
 
+def create_missing_p2p_tax_regs(session, base_url, token, p2p_id, addr_id,
+                                tax_regs, cc, dry_run):
+    """Cree dans P2P les tax regs que la synchronisation Coupa n'a pas propagees.
+
+    Coupa ne synchronise SIM -> P2P que les tax registrations `local=false`
+    (la TVA). SIREN et SIRET (`local=true`) restent cote SIM : il faut les
+    creer explicitement dans le P2P.
+
+    On RELIT toujours le P2P avant de creer : creer une tax reg que la
+    synchronisation a deja posee produit un doublon, exactement ce que
+    cleanup_p2p_duplicates.py doit ensuite reparer.
+
+    tax_regs : liste de (number, local, libelle).
+    """
+    def keys_p2p():
+        r = get_p2p(session, base_url, token, p2p_id)
+        return active_tax_reg_keys(r.json()) if r.status_code == 200 else set()
+
+    existing = keys_p2p()
+    lignes, erreurs = [], []
+    relu = False
+
+    for number, local, libelle in tax_regs:
+        if not number:
+            continue
+        cle = (str(number), as_bool(local))
+        if cle in existing:
+            lignes.append(f"P2P {libelle}: deja present (sync Coupa)")
+            continue
+
+        # La sync de la TVA (local=false) peut n'etre pas encore visible juste
+        # apres l'ecriture SIM. Une seule relecture differee avant de conclure :
+        # inutile pour local=true, que Coupa ne propage jamais.
+        if not as_bool(local) and not relu and not dry_run:
+            time.sleep(SYNC_RECHECK_DELAY)
+            existing = keys_p2p()
+            relu = True
+            if cle in existing:
+                lignes.append(f"P2P {libelle}: deja present (sync Coupa, differee)")
+                continue
+
+        ok = create_p2p_tax_reg(session, base_url, token, p2p_id, addr_id,
+                                number, local, cc, dry_run)
+        lignes.append(f"P2P {libelle}: {'cree' if ok else 'ECHEC'} ({number}, pays {cc})")
+        if not ok:
+            erreurs.append(f"P2P {libelle}")
+        else:
+            existing.add(cle)
+
+    return lignes, erreurs
+
+
 def find_p2p_duplicates(p2p_json):
     """Doublons de tax regs actives sur la 1re adresse P2P.
 
@@ -396,9 +453,8 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
       1. Desactivation des tax regs SIM puis P2P
       2. Maj nom / display name / adresse primaire du SIM
       3. Creation des tax regs SIM (TVA local=false, SIREN/SIRET local=true)
-
-    La propagation des tax regs vers P2P est laissee a la synchronisation
-    automatique de Coupa : le script ne cree plus rien cote P2P.
+      4. Completion du P2P : relecture puis creation des seules tax regs
+         absentes. Coupa ne propage que local=false (la TVA).
     """
     log_, erreurs = [], []
 
@@ -490,12 +546,12 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
             "nom" if name else None,
             "display name" if dname else None])))
 
-    # --- Creation des tax regs SIM ---
-    # Rien n'est cree cote P2P : Coupa propage automatiquement le SIM vers le P2P.
+    # --- Creation des tax regs SIM puis completion du P2P ---
+    tax_regs = [(data.get("tva"),   False, "VAT"),
+                (data.get("siren"), True,  "SIREN"),
+                (data.get("siret"), True,  "SIRET")]
     if flags.get("tax_reg"):
-        for number, local, libelle in [(data.get("tva"), False, "VAT"),
-                                       (data.get("siren"), True, "SIREN"),
-                                       (data.get("siret"), True, "SIRET")]:
+        for number, local, libelle in tax_regs:
             if not number:
                 continue
             ok, info = create_sim_tax_reg(session, base_url, token, sim_id,
@@ -505,6 +561,15 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
                         f"({number}, pays {tax_cc})")
             if not ok:
                 erreurs.append(f"SIM {libelle}: {info}")
+
+        # Coupa ne propage que local=false : SIREN et SIRET doivent etre crees
+        # dans le P2P. On relit d'abord pour ne pas doubler ce qui est deja la.
+        if p2p_addr_id:
+            lignes, errs = create_missing_p2p_tax_regs(
+                session, base_url, token, p2p_id, p2p_addr_id,
+                tax_regs, tax_cc, dry_run)
+            log_.extend(lignes)
+            erreurs.extend(errs)
 
     return len(erreurs) == 0, {"sim_id": sim_id, "sim_name": sim_name,
                                "log": log_, "errors": erreurs}

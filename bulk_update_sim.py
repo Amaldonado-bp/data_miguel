@@ -25,9 +25,11 @@ Pour chaque fournisseur :
        (pays = colonne "address country")
     3. Création des tax regs SIM : TVA (local=false), SIREN et SIRET (local=true)
        (pays = colonne "tax country")
+    4. Complétion du P2P : relecture puis création des seules tax regs absentes
 
-Aucune tax reg n'est créée côté P2P : Coupa propage automatiquement le SIM
-vers le P2P.
+Coupa ne propage SIM -> P2P que les tax regs local=false (la TVA). SIREN et
+SIRET doivent être créés explicitement côté P2P. Le script relit toujours le
+P2P avant de créer, pour ne pas doubler ce que la synchronisation a déjà posé.
 
 La logique métier vit dans sim_p2p_core.py, partagée avec app.py.
 

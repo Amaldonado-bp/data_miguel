@@ -1,18 +1,18 @@
 """
 Nettoyage des doublons de tax registrations P2P
 ================================================
-Coupa synchronise automatiquement SIM -> P2P a la creation d'une tax
-registration. Une ancienne version de bulk_update_sim.py creait EN PLUS les tax
-regs P2P a la main => 6 tax regs actives par fournisseur au lieu de 3.
+Coupa propage SIM -> P2P les tax registrations local=false (la TVA). Une
+ancienne version de bulk_update_sim.py creait EN PLUS les tax regs P2P a la
+main, sans relire au prealable => tax regs en double par fournisseur.
 
 Ce script detecte les doublons (meme number + meme local) sur l'adresse P2P et
 desactive celui au plus grand id — le cree manuellement, donc le plus recent.
 La tax reg conservee est celle au plus petit id : celle de la sync automatique.
 
 QUAND L'UTILISER
-  bulk_update_sim.py ne cree plus aucune tax reg cote P2P : il ecrit dans le
-  SIM et laisse Coupa propager. Il ne produit donc plus de doublons. Ce script
-  reste utile pour :
+  bulk_update_sim.py relit desormais le P2P avant d'y creer quoi que ce soit
+  (create_missing_p2p_tax_regs dans sim_p2p_core.py) : il ne produit plus de
+  doublons. Ce script reste utile pour :
     - remettre a plat les fournisseurs traites par l'ancienne version
     - controler ponctuellement qu'aucun doublon n'est reapparu
 
