@@ -332,6 +332,10 @@ _PAT = {
     "p2p_id":       [r'p2p.*id', r'coupa.*p2p', r'id.*p2p', r'p2p\b', r'coupa.*id', r'supplier.*id'],
     "name":         [r'^name$', r'^nom$', r'raison.{0,5}sociale'],
     "display_name": [r'display.{0,5}name', r'nom.{0,5}affich'],
+    # "address line 2" doit passer AVANT "street" : sinon le motif adresse\b
+    # revendique la colonne ligne 2 (l'attribution est exclusive).
+    "street2":      [r'address.*line.*2', r'street.*(line.*)?2',
+                     r'adresse.*(ligne.*)?2', r'complement.*adresse'],
     "street":       [r'adresse.{0,5}(n|rue|1)', r'^rue$', r'^street', r'adresse\b'],
     "city":         [r'^ville$', r'^city$'],
     "postal":       [r'code.{0,5}postal', r'postal.{0,5}code', r'\bcp\b', r'zip'],
@@ -376,6 +380,10 @@ def process_one(base_url, token, p2p_id, mapping, row, flags, dry_run):
             ("tva", "siren", "siret", "street", "city", "postal",
              "address_country", "tax_country", "name", "display_name")}
     data["active_raw"] = _sv(row, mapping.get("active"))
+    # street2 : colonne non mappee -> None (on ne touche pas a la ligne 2) ;
+    # mappee avec une cellule vide -> "" (on efface la ligne 2 dans Coupa).
+    data["street2"] = ((_sv(row, mapping["street2"]) or "")
+                       if mapping.get("street2") else None)
     return process_supplier(_SESSION, base_url, token, p2p_id, data, flags, dry_run)
 
 
@@ -753,9 +761,12 @@ with tab1:
         with c2:
             st.markdown("**Address**")
             c_street  = _sel("Street - Line 1", "street")
+            c_street2 = _sel("Street - Line 2", "street2")
             c_city    = _sel("City", "city")
             c_postal  = _sel("Postal code", "postal")
             c_addr_country = _sel("Country", "address_country")
+            st.caption("Enter the **ISO country code** (FR, DE, IT...). "
+                       "Coupa only accepts ISO codes.")
 
         with c3:
             st.markdown("**Tax registrations**")
@@ -763,13 +774,15 @@ with tab1:
             c_siren = _sel("SIREN", "siren")
             c_siret = _sel("SIRET", "siret")
             c_tax_country = _sel("Tax country", "tax_country")
-            st.caption("Country of the tax registrations. Defaults to FR if unmapped.")
+            st.caption("Country of the tax registrations. Enter the **ISO country "
+                       "code** (FR, DE, IT...). Defaults to FR if unmapped.")
 
         def _m(c): return None if c == NONE_OPTION else c
         st.session_state.col_mapping = {
             "p2p_id": _m(c_p2p), "active": _m(c_statut),
             "name": _m(c_name), "display_name": _m(c_dname),
-            "street": _m(c_street), "city": _m(c_city), "postal": _m(c_postal),
+            "street": _m(c_street), "street2": _m(c_street2),
+            "city": _m(c_city), "postal": _m(c_postal),
             "address_country": _m(c_addr_country), "tax_country": _m(c_tax_country),
             "tva": _m(c_tva), "siren": _m(c_siren), "siret": _m(c_siret),
         }
@@ -789,15 +802,18 @@ with tab2:
 
     c1, c2 = st.columns(2)
     with c1:
-        upd_addr = st.checkbox("Address  (street, city, postal code, address country)", value=True)
+        upd_addr = st.checkbox(
+            "Address  (street line 1 & 2, city, postal code, address country)", value=True)
         upd_tax  = st.checkbox("Tax registrations  (VAT / SIREN / SIRET)", value=True)
     with c2:
-        upd_name  = st.checkbox("Name", value=False)
-        upd_dname = st.checkbox("Display Name", value=False)
+        upd_name   = st.checkbox("Name", value=False)
+        upd_dname  = st.checkbox("Display Name", value=False)
+        upd_status = st.checkbox("Status  (Active / Inactive)", value=False)
 
     st.session_state.update_flags = {
         "address": upd_addr, "tax_reg": upd_tax,
         "name": upd_name, "display_name": upd_dname,
+        "status": upd_status,
     }
 
     if any([upd_addr, upd_tax, upd_name, upd_dname]):

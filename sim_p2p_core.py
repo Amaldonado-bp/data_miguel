@@ -171,23 +171,29 @@ def as_list(v):
 
 
 def country_code(value, default=None):
-    """Code ISO a 2 lettres a partir d'un libelle de pays OU d'un code deja saisi.
+    """Retourne (code_ISO, erreur).
 
-    'FRANCE' -> 'FR', 'France' -> 'FR', 'FR' -> 'FR', 'de' -> 'DE'.
-    Un libelle inconnu est renvoye tel quel en majuscules s'il fait 2 lettres,
-    sinon on retombe sur `default`.
+    Coupa attend un code ISO a 2 lettres ('FR', 'DE'). On accepte aussi les
+    quelques libelles courants de COUNTRY_CODES par tolerance.
+
+    - valeur absente        -> (default, None)   rien a mettre a jour
+    - 'FR' / 'de'           -> ('FR' / 'DE', None)
+    - 'FRANCE'              -> ('FR', None)
+    - 'Deutschland', 'XYZ'  -> (None, message)   remonte en erreur, JAMAIS
+                                                 remplace silencieusement par
+                                                 le defaut : ecrire le mauvais
+                                                 pays est pire que ne rien faire
     """
-    if not value:
-        return default
+    if value is None or not str(value).strip():
+        return default, None
     v = str(value).strip()
-    if not v:
-        return default
+    if len(v) == 2 and v.isalpha():
+        return v.upper(), None
     code = COUNTRY_CODES.get(v.upper())
     if code:
-        return code
-    if len(v) == 2 and v.isalpha():
-        return v.upper()
-    return default
+        return code, None
+    return None, (f"pays '{v}' non reconnu : renseigner le code ISO "
+                  f"a 2 lettres (FR, DE, IT...)")
 
 
 # ---------------------------------------------------------------------------
@@ -216,8 +222,15 @@ def get_sim(session, base_url, token, sim_id):
 
 
 def update_sim(session, base_url, token, sim_id, addr_id,
-               name, display_name, street, city, postal, cc, dry_run):
-    """Maj nom / display name / adresse primaire du SIM. Retourne (ok, detail)."""
+               name, display_name, street, street2, city, postal, cc, dry_run):
+    """Maj nom / display name / adresse primaire du SIM. Retourne (ok, detail).
+
+    REGLE : un champ non renseigne n'est PAS envoye, donc pas modifie dans
+    Coupa. `street2` fait exception utile : la chaine vide est transmise telle
+    quelle, ce qui vide la ligne 2 de l'adresse. On distingue donc
+    "colonne non mappee" (None -> on ne touche pas) de "colonne mappee, cellule
+    vide" ("" -> on efface).
+    """
     if dry_run:
         return True, "simulation"
     payload = {}
@@ -225,12 +238,13 @@ def update_sim(session, base_url, token, sim_id, addr_id,
         payload["name"] = name
     if display_name:
         payload["display-name"] = display_name
-    if any([street, city, postal, cc]):
-        a = {"id": addr_id, "street-address2": ""}
-        if street: a["street-address"] = street
-        if city:   a["city"]           = city
-        if postal: a["postal-code"]    = postal
-        if cc:     a["country"]        = {"code": cc}
+    if any(v is not None and v != "" for v in (street, city, postal, cc)) or street2 is not None:
+        a = {"id": addr_id}
+        if street:            a["street-address"]  = street
+        if street2 is not None: a["street-address2"] = street2
+        if city:              a["city"]            = city
+        if postal:            a["postal-code"]     = postal
+        if cc:                a["country"]         = {"code": cc}
         payload["supplier-information-addresses"] = [a]
     if not payload:
         return True, "rien a mettre a jour"
@@ -367,17 +381,18 @@ def find_p2p_duplicates(p2p_json):
 def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
     """Traite un fournisseur de bout en bout.
 
-    data  : {tva, siren, siret, street, city, postal, address_country,
+    data  : {tva, siren, siret, street, street2, city, postal, address_country,
              tax_country, name, display_name, active_raw}
-            -- valeurs deja nettoyees, None si absent
-    flags : {address, tax_reg, name, display_name}  -- quelles maj appliquer
+            -- None = colonne non mappee, le champ n'est PAS mis a jour
+    flags : {address, tax_reg, name, display_name, status}
+            -- quelles familles de champs mettre a jour
 
     Retourne (ok, detail) avec detail = {sim_id, sim_name, log, errors}.
 
     Enchainement :
-      0. Colonne Active = Non/No/False -> desactivation du P2P, ON S'ARRETE LA.
-         Inutile de mettre a jour l'adresse ou les tax regs d'un fournisseur
-         qu'on desactive : aucun appel supplementaire n'est fait.
+      0. Si flags['status'] et colonne Active = Non/No/False -> desactivation
+         du P2P, ON S'ARRETE LA. Inutile de mettre a jour l'adresse ou les tax
+         regs d'un fournisseur qu'on desactive : aucun appel supplementaire.
       1. Desactivation des tax regs SIM puis P2P
       2. Maj nom / display name / adresse primaire du SIM
       3. Creation des tax regs SIM (TVA local=false, SIREN/SIRET local=true)
@@ -389,7 +404,8 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
 
     # --- Etape 0 : desactivation du fournisseur, court-circuit ---
     active_raw = data.get("active_raw")
-    if active_raw and str(active_raw).strip().lower() in INACTIVE_VALUES:
+    if (flags.get("status") and active_raw
+            and str(active_raw).strip().lower() in INACTIVE_VALUES):
         ok, detail = deactivate_p2p_supplier(session, base_url, token, p2p_id, dry_run)
         log_.append(f"P2P: {'desactive' if ok else 'ECHEC desactivation'} "
                     f"(active={active_raw}) -> aucune autre maj")
@@ -425,10 +441,16 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
 
     # Deux pays distincts : celui de l'adresse et celui des tax registrations.
     # Ils peuvent differer (etablissement dans un pays, immatriculation fiscale
-    # dans un autre). L'adresse n'est mise a jour que si un pays est fourni ;
-    # les tax regs retombent sur FR faute de colonne.
-    addr_cc = country_code(data.get("address_country"))
-    tax_cc  = country_code(data.get("tax_country"), default="FR")
+    # dans un autre). Coupa attend un code ISO a 2 lettres.
+    # Une valeur non reconnue est une ERREUR : on ne devine pas.
+    addr_cc, err_addr = country_code(data.get("address_country"))
+    tax_cc,  err_tax  = country_code(data.get("tax_country"), default="FR")
+    if err_addr:
+        return False, {"sim_id": sim_id, "sim_name": sim_name,
+                       "error": f"address country: {err_addr}"}
+    if err_tax:
+        return False, {"sim_id": sim_id, "sim_name": sim_name,
+                       "error": f"tax country: {err_tax}"}
 
     # --- Desactivation des tax regs existantes ---
     if flags.get("tax_reg") and sim_active:
@@ -441,22 +463,30 @@ def process_supplier(session, base_url, token, p2p_id, data, flags, dry_run):
         log_.append(f"P2P: {n}/{len(p2p_active)} tax registrations desactivees")
 
     # --- Maj adresse / nom ---
-    do_addr = flags.get("address") and any(
-        [data.get("street"), data.get("city"), data.get("postal"), addr_cc])
+    do_addr = flags.get("address") and (
+        any([data.get("street"), data.get("city"), data.get("postal"), addr_cc])
+        or data.get("street2") is not None)
     name  = data.get("name")         if flags.get("name")         else None
     dname = data.get("display_name") if flags.get("display_name") else None
     if do_addr or name or dname:
         ok, detail = update_sim(
             session, base_url, token, sim_id, sim_addr_id, name, dname,
-            data.get("street") if do_addr else None,
-            data.get("city")   if do_addr else None,
-            data.get("postal") if do_addr else None,
-            addr_cc            if do_addr else None, dry_run)
+            data.get("street")  if do_addr else None,
+            data.get("street2") if do_addr else None,
+            data.get("city")    if do_addr else None,
+            data.get("postal")  if do_addr else None,
+            addr_cc             if do_addr else None, dry_run)
         if not ok:
             return False, {"sim_id": sim_id, "sim_name": sim_name,
                            "error": f"SIM update: {detail}"}
+        champs_addr = ", ".join(filter(None, [
+            "rue"    if data.get("street")  else None,
+            "ligne 2" if data.get("street2") is not None else None,
+            "ville"  if data.get("city")    else None,
+            "CP"     if data.get("postal")  else None,
+            f"pays {addr_cc}" if addr_cc    else None]))
         log_.append("SIM mis a jour: " + ", ".join(filter(None, [
-            f"adresse (pays {addr_cc})" if do_addr else None,
+            f"adresse ({champs_addr})" if do_addr else None,
             "nom" if name else None,
             "display name" if dname else None])))
 

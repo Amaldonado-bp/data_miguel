@@ -6,9 +6,16 @@ automatiquement via GET /api/supplier_information?supplier_id={p2p_id}.
 
 Colonnes reconnues (noms détectés souplement, toutes optionnelles sauf le P2P ID) :
     p2p id, name, display name, siren, siret, tva/vat,
-    adresse/street, ville/city, code postal, active
+    adresse/street, address line 2, ville/city, code postal, active
     address country   pays de l'adresse SIM        (aussi : pays / country)
     tax country       pays des tax registrations   (FR par défaut si absente)
+
+Les deux colonnes de pays attendent un CODE ISO à 2 lettres (FR, DE, IT).
+Une valeur non reconnue met le fournisseur en erreur au lieu d'écrire un pays
+approximatif.
+
+Une colonne non mappée n'est jamais mise à jour. Seule "address line 2" fait
+exception : mappée avec une cellule vide, elle efface la ligne 2 de l'adresse.
 
 Pour chaque fournisseur :
     0. Si la colonne Active vaut Non/No/False : passage du P2P en inactive
@@ -35,6 +42,7 @@ Exemples
     python bulk_update_sim.py --env PROD --execute     PROD, REEL
     python bulk_update_sim.py --limit 1 --execute      1 fournisseur
     python bulk_update_sim.py --no-tax-reg --execute   adresse/nom seulement
+    python bulk_update_sim.py --no-status --execute    ignorer la colonne Active
 """
 
 import argparse
@@ -57,6 +65,10 @@ COLS = {
     "p2p_id":       [r'p2p.*id', r'coupa.*id', r'supplier.*id', r'^p2p$', r'^id$'],
     "name":         [r'^name$', r'^nom$', r'raison.{0,5}sociale'],
     "display_name": [r'display.{0,5}name', r'nom.{0,5}affich'],
+    # "address line 2" doit passer AVANT "street" : sinon le motif adresse\b
+    # revendique la colonne ligne 2 (l'attribution est exclusive).
+    "street2":      [r'address.*line.*2', r'street.*(line.*)?2',
+                     r'adresse.*(ligne.*)?2', r'complement.*adresse'],
     "street":       [r'adresse.{0,5}(n|rue|1)', r'^rue$', r'^street', r'adresse\b'],
     "city":         [r'^ville$', r'^city$'],
     "postal":       [r'code.{0,5}postal', r'postal.{0,5}code', r'\bcp\b', r'zip'],
@@ -118,9 +130,13 @@ def read_rows(path, forced_id_col=None):
     def cell(row, champ):
         col = mapping.get(champ)
         if not col:
-            return None
+            return None                       # colonne non mappee -> non modifie
         v = row.get(col)
-        return (str(v).strip() or None) if v is not None else None
+        texte = str(v).strip() if v is not None else ""
+        if champ == "street2":
+            # Seul champ ou une cellule vide est un ordre : effacer la ligne 2.
+            return texte
+        return texte or None
 
     lignes, vides, doublons = {}, 0, 0
     for row in df.to_dict("records"):
@@ -172,12 +188,15 @@ def main():
     parser.add_argument("--no-address",  action="store_true", help="Ne pas toucher a l'adresse.")
     parser.add_argument("--no-tax-reg",  action="store_true", help="Ne pas toucher aux tax regs.")
     parser.add_argument("--no-name",     action="store_true", help="Ne pas toucher au nom.")
+    parser.add_argument("--no-status",   action="store_true",
+                        help="Ne pas desactiver les fournisseurs (ignore la colonne Active).")
     args = parser.parse_args()
 
     dry_run = not args.execute
     workers = max(1, args.workers)
     flags = {"address": not args.no_address, "tax_reg": not args.no_tax_reg,
-             "name": not args.no_name, "display_name": not args.no_name}
+             "name": not args.no_name, "display_name": not args.no_name,
+             "status": not args.no_status}
 
     cfg = resolve_env(args, SCRIPT_DIR)
     actives = [k for k, v in flags.items() if v] or ["(aucune)"]
