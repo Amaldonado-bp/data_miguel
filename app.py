@@ -12,6 +12,7 @@ import re
 import io
 import os
 import base64
+import time
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -193,9 +194,22 @@ for k, v in {
     "token": None, "base_url": "", "connected": False,
     "df": None, "col_mapping": {}, "update_flags": {},
     "results": [], "page": "Home", "connect_error": "",
+    "token_exp": 0,          # epoch d'expiration du token OAuth Coupa
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+# Duree d'inactivite au-dela de laquelle la session est fermee (secondes).
+# La navigation entre onglets recharge la page : c'est le sessionStorage du
+# navigateur, rafraichi a chaque action de l'utilisateur, qui porte la session.
+IDLE_TIMEOUT = 5 * 60
+
+
+def _clear_session(msg=""):
+    st.session_state.token      = None
+    st.session_state.token_exp  = 0
+    st.session_state.connected  = False
+    st.session_state.connect_error = msg
 
 # Handle navigation from mini nav icon clicks (query param ?nav=xxx)
 _NAV_MAP = {
@@ -236,29 +250,57 @@ def _sv(row, col):
     return str(v).strip() or None
 
 def api_get_token(base_url, client_id, secret):
+    """Retourne (token, expiration_epoch, erreur)."""
     try:
         r = requests.post(f"{base_url}/oauth2/token", data={
             "client_id": client_id, "client_secret": secret,
             "grant_type": "client_credentials", "scope": SCOPES_SIM,
         }, verify=False, timeout=15)
-        if r.status_code == 200: return r.json().get("access_token"), None
-        return None, f"HTTP {r.status_code}: {r.text[:200]}"
+        if r.status_code == 200:
+            d = r.json()
+            # On renouvelle 60 s avant l'expiration annoncee par Coupa, pour ne
+            # jamais partir en appel API avec un token qui expire en vol.
+            ttl = int(d.get("expires_in", 3600))
+            return d.get("access_token"), time.time() + ttl - 60, None
+        return None, 0, f"HTTP {r.status_code}: {r.text[:200]}"
     except Exception as e:
-        return None, str(e)
+        return None, 0, str(e)
 
 # Restore session from saved token (when Streamlit session resets after page navigation)
 if st.query_params.get("api_restore") == "1":
     _rt = st.query_params.get("rt", "")
     _ru = st.query_params.get("ru", "").rstrip("/")
     _rn = st.query_params.get("rn", "")
-    if _rt and _ru:
+    try:
+        _re = float(st.query_params.get("re", "0"))
+    except ValueError:
+        _re = 0.0
+    if _rt and _ru and (_re == 0 or _re > time.time()):
         st.session_state.token     = _rt
         st.session_state.base_url  = _ru
+        st.session_state.token_exp = _re
         st.session_state.connected = True
         st.session_state.connect_error = ""
-        if _rn and _rn in _NAV_MAP:
-            st.session_state.page = _NAV_MAP[_rn]
+    elif _rt:
+        _clear_session("Session expired, please reconnect.")
+    if _rn and _rn in _NAV_MAP:
+        st.session_state.page = _NAV_MAP[_rn]
     st.query_params.clear()
+
+# Deconnexion demandee par le JS : inactivite depassee ou token expire.
+if st.query_params.get("api_logout") == "1":
+    _reason = st.query_params.get("why", "idle")
+    _clear_session("Session expired after 5 minutes of inactivity."
+                   if _reason == "idle" else "Session expired, please reconnect.")
+    _ln = st.query_params.get("ln", "")
+    if _ln and _ln in _NAV_MAP:
+        st.session_state.page = _NAV_MAP[_ln]
+    st.query_params.clear()
+
+# Token arrive a expiration pendant que la page etait ouverte.
+if (st.session_state.get("connected") and st.session_state.get("token_exp")
+        and st.session_state.token_exp <= time.time()):
+    _clear_session("Session expired, please reconnect.")
 
 # Handle API connection submitted from the nav form (placed here, after api_get_token is defined)
 if st.query_params.get("api_connect") == "1":
@@ -269,15 +311,15 @@ if st.query_params.get("api_connect") == "1":
     _acid = st.query_params.get("api_cid", "")
     _asec = st.query_params.get("api_sec", "")
     if _aurl and _acid and _asec:
-        _tok, _err = api_get_token(_aurl, _acid, _asec)
+        _tok, _exp, _err = api_get_token(_aurl, _acid, _asec)
         if _tok:
             st.session_state.token     = _tok
             st.session_state.base_url  = _aurl
+            st.session_state.token_exp = _exp
             st.session_state.connected = True
             st.session_state.connect_error = ""
         else:
-            st.session_state.connected = False
-            st.session_state.connect_error = _err or "Connection failed"
+            _clear_session(_err or "Connection failed")
     else:
         st.session_state.connect_error = "Please enter a valid URL, Client ID and Secret."
     if _nav_page and _nav_page in _NAV_MAP:
@@ -347,37 +389,96 @@ _py_token     = st.session_state.get("token", "") or ""
 _py_base_url  = st.session_state.get("base_url", "") or ""
 _NAV_REVERSE  = {v: k for k, v in _NAV_MAP.items()}
 _py_nav_key   = _NAV_REVERSE.get(page, "home")
+_py_token_exp = float(st.session_state.get("token_exp") or 0)
+_py_idle_ms   = IDLE_TIMEOUT * 1000
 
 st.iframe(f"""<script>
 (function() {{
-  var LS  = parent.localStorage;
   var SS  = parent.sessionStorage;
   var KEY = '__bsync_api_';
   var pyConnected = {_py_connected};
   var pyToken     = "{_py_token}";
   var pyUrl       = "{_py_base_url}";
+  var pyExp       = {_py_token_exp};      // expiration du token OAuth (epoch, s)
   var pyNavKey    = "{_py_nav_key}";
+  var IDLE_MS     = {_py_idle_ms};        // inactivite maximale
 
+  function now()   {{ return Date.now(); }}
+  function wipe()  {{
+    ['tok','url','nav','exp','last'].forEach(function(k) {{ SS.removeItem('__bsync_' + k); }});
+    SS.removeItem(KEY + 'api_sec');       // le secret ne survit pas a la session
+  }}
+  function touch() {{ SS.setItem('__bsync_last', String(now())); }}
+
+  // La navigation entre onglets recharge la page : Streamlit repart sur une
+  // session vierge. C'est le sessionStorage qui porte la connexion d'une page
+  // a l'autre, et 'last' qui date la derniere action de l'utilisateur.
   if (pyConnected && pyToken) {{
     SS.setItem('__bsync_tok', pyToken);
     SS.setItem('__bsync_url', pyUrl);
     SS.setItem('__bsync_nav', pyNavKey);
+    SS.setItem('__bsync_exp', String(pyExp));
+    if (!SS.getItem('__bsync_last')) touch();
   }}
 
-  if (!pyConnected && !parent.location.search.includes('api_restore')) {{
-    var saved_tok = SS.getItem('__bsync_tok');
-    var saved_url = SS.getItem('__bsync_url');
-    var saved_nav = SS.getItem('__bsync_nav') || 'home';
-    if (saved_tok && saved_url && saved_url.length > 8) {{
-      parent.location.href = '?api_restore=1&rn=' + saved_nav + '&rt=' + encodeURIComponent(saved_tok) + '&ru=' + encodeURIComponent(saved_url);
+  if (!pyConnected && !parent.location.search.includes('api_restore')
+                   && !parent.location.search.includes('api_logout')) {{
+    var tok  = SS.getItem('__bsync_tok');
+    var url  = SS.getItem('__bsync_url');
+    var exp  = parseFloat(SS.getItem('__bsync_exp') || '0');
+    var last = parseFloat(SS.getItem('__bsync_last') || '0');
+
+    if (tok && url && url.length > 8) {{
+      var idle    = last > 0 && (now() - last) > IDLE_MS;
+      var expired = exp > 0 && (now() / 1000) >= exp;
+      if (idle || expired) {{
+        wipe();
+        parent.location.href = '?api_logout=1&why=' + (idle ? 'idle' : 'token')
+                             + '&ln=' + encodeURIComponent(pyNavKey);
+      }} else {{
+        // rn = la page DEMANDEE (deja resolue cote Python), pas la precedente :
+        // sinon un clic sur un onglet renvoie sur celui d'ou l'on vient.
+        touch();
+        parent.location.href = '?api_restore=1&rn=' + encodeURIComponent(pyNavKey)
+                             + '&rt=' + encodeURIComponent(tok)
+                             + '&ru=' + encodeURIComponent(url)
+                             + '&re=' + encodeURIComponent(String(exp));
+      }}
       return;
     }}
   }}
 
-  if (!pyConnected && !pyToken) {{
-    SS.removeItem('__bsync_tok');
-    SS.removeItem('__bsync_url');
-    SS.removeItem('__bsync_nav');
+  if (!pyConnected && !pyToken) wipe();
+
+  // --- Suivi d'activite + fermeture automatique apres inactivite ---
+  if (pyConnected) {{
+    var derniereEcriture = 0;
+    function activite() {{
+      // Ecriture throttlee a 5 s : inutile de toucher le storage a chaque pixel.
+      if (now() - derniereEcriture > 5000) {{ derniereEcriture = now(); touch(); }}
+    }}
+    ['mousemove','mousedown','keydown','scroll','touchstart','click','input']
+      .forEach(function(e) {{
+        parent.window.addEventListener(e, activite, {{passive: true, capture: true}});
+      }});
+    touch();
+
+    // Verification periodique : la page peut rester ouverte sans interaction.
+    if (!parent.window.__bsyncIdleTimer) {{
+      parent.window.__bsyncIdleTimer = parent.setInterval(function() {{
+        var last = parseFloat(SS.getItem('__bsync_last') || '0');
+        var exp  = parseFloat(SS.getItem('__bsync_exp')  || '0');
+        var idle    = last > 0 && (now() - last) > IDLE_MS;
+        var expired = exp > 0 && (now() / 1000) >= exp;
+        if (idle || expired) {{
+          parent.clearInterval(parent.window.__bsyncIdleTimer);
+          parent.window.__bsyncIdleTimer = null;
+          wipe();
+          parent.location.href = '?api_logout=1&why=' + (idle ? 'idle' : 'token')
+                               + '&ln=' + encodeURIComponent(pyNavKey);
+        }}
+      }}, 15000);
+    }}
   }}
 }})();
 </script>""", height=1)
